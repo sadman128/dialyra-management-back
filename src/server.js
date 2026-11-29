@@ -11,6 +11,12 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 
 app.disable('x-powered-by');
+if (process.env.TRUST_PROXY !== undefined && process.env.TRUST_PROXY !== '') {
+  const tp = process.env.TRUST_PROXY === 'true'
+    ? true
+    : (process.env.TRUST_PROXY === 'false' ? false : (parseInt(process.env.TRUST_PROXY, 10) || false));
+  app.set('trust proxy', tp);
+}
 
 // Security headers (equivalent to baseline Helmet protections with zero dependency overhead)
 app.use((_req, res, next) => {
@@ -49,7 +55,15 @@ function createRateLimiter({ windowMs = 60000, max = 120, keyPrefix = 'rl' } = {
     const key = `${keyPrefix}:${req.ip || 'unknown'}`;
     let entry = hits.get(key);
     if (!entry || entry.resetAt <= now) {
-      if (hits.size > 10000) hits.clear();
+      if (hits.size > 10000) {
+        for (const [k, v] of hits.entries()) {
+          if (v.resetAt <= now) hits.delete(k);
+        }
+        if (hits.size > 10000) {
+          const oldestKey = hits.keys().next().value;
+          if (oldestKey) hits.delete(oldestKey);
+        }
+      }
       entry = { count: 0, resetAt: now + windowMs };
       hits.set(key, entry);
     }
@@ -78,6 +92,8 @@ const webhookLimiter = createRateLimiter({
 });
 
 app.use('/api/v1/auth/login', authLimiter);
+app.use('/api/v1/auth/refresh', authLimiter);
+app.use('/api/v1/auth/logout', authLimiter);
 app.use('/api/v1/inbound', webhookLimiter);
 app.use('/api/v1/dialyra-callback', webhookLimiter);
 app.use('/api/v1/calls/callback', webhookLimiter);
@@ -155,7 +171,8 @@ app.get('/health', (req, res) => {
 
 // 404 Fallback for undefined routes
 app.use((req, res, next) => {
-  if (req.path.startsWith('/api/') || req.path === '/help' || req.path === '/health') {
+  const rawUrl = req.originalUrl || req.path || '';
+  if (rawUrl.startsWith('/api/') || req.path.startsWith('/api/') || req.path === '/help' || req.path === '/health') {
     return res.status(404).json({
       success: false,
       error: 'ROUTE_NOT_FOUND',

@@ -8,10 +8,10 @@
 const express = require('express');
 const router = express.Router();
 const departmentsService = require('./service');
-const { authenticate } = require('../auth/middleware');
+const { authenticate, requireBusinessContext } = require('../auth/middleware');
 const { validateIntParam, requirePlainObject } = require('../utils/validation');
 
-router.use(authenticate);
+router.use(authenticate, requireBusinessContext);
 router.param('id', validateIntParam('id', 'Department ID'));
 router.param('agent_id', validateIntParam('agent_id', 'Agent ID'));
 
@@ -31,7 +31,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/v1/departments - Create department
-router.post('/', async (req, res) => {
+router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const created = await departmentsService.createDepartment(req.businessId, req.body, token, req.user);
@@ -61,7 +61,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // PUT /api/v1/departments/:id - Update department
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const updated = await departmentsService.updateDepartment(req.params.id, req.body, token, req.user, req.businessId);
@@ -94,7 +94,7 @@ router.delete('/:id', async (req, res) => {
 router.get('/:id/agents', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const agents = await departmentsService.listDepartmentAgents(req.params.id, token);
+    const agents = await departmentsService.listDepartmentAgents(req.params.id, token, req.businessId);
     return res.status(200).json(agents);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -106,10 +106,10 @@ router.get('/:id/agents', async (req, res) => {
 });
 
 // POST /api/v1/departments/:id/agents - Map agent to department
-router.post('/:id/agents', async (req, res) => {
+router.post('/:id/agents', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await departmentsService.addAgentToDepartment(req.params.id, req.body, token);
+    const result = await departmentsService.addAgentToDepartment(req.params.id, req.body, token, req.businessId);
     return res.status(201).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -124,7 +124,7 @@ router.post('/:id/agents', async (req, res) => {
 router.delete('/:id/agents/:agent_id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await departmentsService.removeAgentFromDepartment(req.params.id, req.params.agent_id, token);
+    const result = await departmentsService.removeAgentFromDepartment(req.params.id, req.params.agent_id, token, req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

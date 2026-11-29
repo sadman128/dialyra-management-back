@@ -42,13 +42,19 @@ class CronEngagedService {
             await callbackService.handleCallback({
               ...engineRecord,
               call_session_id: item.call_id,
-              order_id: item.order_id
+              order_id: item.order_id,
+              business_id: item.business_id,
+              internal_order_id: item.order_id
             });
             summary.reconciled++;
             continue;
           }
-        } catch (_) {
+        } catch (lookupErr) {
           // Engine offline or lookup error — fall through cleanly to timeout check
+          await logService.logCaution(
+            `[EngagedCron] Engine history lookup failed for Call #${item.call_id} (Order #${item.order_id}): ${lookupErr.message}. Falling through to timeout check.`,
+            { business_id: item.business_id, context: { queue_id: item.queue_id, call_id: item.call_id } }
+          );
         }
       }
 
@@ -82,11 +88,12 @@ class CronEngagedService {
       const newAttempt = (Number(item.attempt_count) || 0) + 1;
       const autoRetry = Boolean(item.auto_retry);
       const maxRetry = Number(item.max_retry ?? 2);
-      const retryDelayMins = Math.max(0, Number(item.retry_delay_mins || 5));
+      const retryDelayMins = Math.max(0, Number(item.retry_delay_mins ?? 5));
       const shouldRetry = autoRetry && newAttempt <= maxRetry;
 
       // 6. Record timeout attempt in call_history (unique call_session_id rejects any stale late webhook)
       const sessionKey = item.call_id ? String(item.call_id) : `timeout_${item.order_id}_${Date.now()}`;
+      let lateCallbackWon = false;
       try {
         await callHistoryService.recordCall({
           businessId: item.business_id,
@@ -102,9 +109,23 @@ class CronEngagedService {
           recordingUrl: null
         });
       } catch (histErr) {
-        if (histErr.code !== 'ER_DUP_ENTRY') {
+        if (histErr.code === 'ER_DUP_ENTRY') {
+          lateCallbackWon = true;
+        } else {
           await logService.logError(`[EngagedCron] Failed writing call_history for Order #${item.order_id}: ${histErr.message}`);
         }
+      }
+
+      if (lateCallbackWon) {
+        // claimTimedOutRow moved the row 'engaged'→'retry' before the callback
+        // ran, so the callback's wasEngaged check was false. Release the slot here.
+        await cronEngagedRepo.releaseCapacitySlot();
+        await logService.logCaution(
+          `[EngagedCron] Late callback won race for Order #${item.order_id} (Call #${item.call_id}). Slot released by cron.`,
+          { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id } }
+        );
+        summary.skippedRace++;
+        continue;
       }
 
       // 7. Commit final retry/fail state & release +1 capacity slot

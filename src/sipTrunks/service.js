@@ -36,92 +36,63 @@ const devTrunks = new Map([
   }]
 ]);
 
-// 15-Second In-Memory Health Cache
-let healthCache = {
+// 15-Second In-Memory Health Cache (isolated public global cache vs dev fallback)
+let publicHealthCache = {
   is_online: true,
   status: 'online',
   label: 'Dialyra online',
-  last_checked: 0,
-  active_trunks_count: 1
+  last_checked: 0
 };
 const CACHE_TTL_MS = 15000;
 
 class SipTrunkService {
-  /**
-   * High-Frequency Top Navbar Status Endpoint.
-   * Cached with a 15-second TTL to protect Asterisk AMI and Gateway from polling spikes.
-   * Returns: { is_online: boolean, status: string, label: 'Dialyra online'|'Dialyra offline', cached: boolean }
-   * 
-   * @param {string} token
-   * @param {number} businessId
-   */
-  async getHealthStatus(token, businessId = 1) {
-    const now = Date.now();
+  _requireBusinessId(businessId) {
+    const id = Number(businessId);
+    if (!Number.isInteger(id) || id <= 0) {
+      const err = new Error('Valid business context is required.');
+      err.status = 403;
+      throw err;
+    }
+    return id;
+  }
 
-    // 1. Serve cached result if within TTL window
-    if (healthCache.last_checked && (now - healthCache.last_checked < CACHE_TTL_MS)) {
-      return {
-        ...healthCache,
-        cached: true,
-        ttl_remaining_sec: Math.round((CACHE_TTL_MS - (now - healthCache.last_checked)) / 1000)
-      };
+  /**
+   * Public global online check (never sends user tokens and never caches user-scoped data).
+   */
+  async getPublicHealthStatus() {
+    const now = Date.now();
+    if (publicHealthCache.last_checked && (now - publicHealthCache.last_checked < CACHE_TTL_MS)) {
+      return { ...publicHealthCache, cached: true };
     }
 
-    // 2. Refresh status from Main Engine via repository
     try {
-      let isOnline = false;
-      let activeTrunks = 0;
-
-      try {
-        const health = await sipTrunkRepository.fetchRealtimeHealth(token);
-        if (health && (health.status === 'ok' || health.status === 'healthy' || health.registered_trunks > 0)) {
-          isOnline = true;
-          activeTrunks = health.registered_trunks || health.active_trunks || 1;
-        }
-      } catch (_) {
-        // Fallback to active trunks list inspection
-        const trunksData = await sipTrunkRepository.fetchTrunks(token);
-        const list = Array.isArray(trunksData) ? trunksData : (trunksData.items || trunksData.data || []);
-        const activeList = list.filter(t => t.status === 'registered' || t.status === 'active' || t.is_active === 1);
-        isOnline = activeList.length > 0;
-        activeTrunks = activeList.length;
-      }
-
-      // Update cache
-      healthCache = {
+      const health = await sipTrunkRepository.fetchRealtimeHealth(null);
+      const isOnline = Boolean(health && (health.status === 'ok' || health.status === 'healthy' || Number(health.registered_trunks) > 0));
+      publicHealthCache = {
         is_online: isOnline,
         status: isOnline ? 'online' : 'offline',
         label: isOnline ? 'Dialyra online' : 'Dialyra offline',
-        last_checked: now,
-        active_trunks_count: activeTrunks
+        last_checked: now
       };
-
-      return { ...healthCache, cached: false };
+      return { ...publicHealthCache, cached: false };
     } catch (err) {
-      // In offline development mode: Fall back to local devTrunks state
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      if (process.env.NODE_ENV !== 'production' && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
         const hasActive = Array.from(devTrunks.values()).some(t => t.status === 'registered' || t.is_active === 1);
-        healthCache = {
+        publicHealthCache = {
           is_online: hasActive,
           status: hasActive ? 'online' : 'offline',
           label: hasActive ? 'Dialyra online' : 'Dialyra offline',
-          last_checked: now,
-          active_trunks_count: hasActive ? 1 : 0,
-          _dev_mode: true
+          last_checked: now
         };
-        return { ...healthCache, cached: false };
+        return { ...publicHealthCache, cached: false };
       }
-
-      // Live error state
-      healthCache = {
-        is_online: false,
-        status: 'offline',
-        label: 'Dialyra offline',
-        last_checked: now,
-        active_trunks_count: 0,
-        error: err.message
+      // Do not poison cache for transient 401 on public probe if health endpoint requires auth
+      return {
+        is_online: err.status === 401,
+        status: err.status === 401 ? 'online' : 'offline',
+        label: err.status === 401 ? 'Dialyra online' : 'Dialyra offline',
+        cached: false
       };
-      return { ...healthCache, cached: false };
     }
   }
 
@@ -129,13 +100,17 @@ class SipTrunkService {
    * List all SIP trunks for the business.
    */
   async listTrunks(token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     try {
-      const data = await sipTrunkRepository.fetchTrunks(token);
-      const items = Array.isArray(data) ? data : (data.items || data.data || []);
+      const data = await sipTrunkRepository.fetchTrunks(token, bizId);
+      const rawItems = Array.isArray(data) ? data : (data.items || data.data || []);
+      const items = rawItems.filter((t) =>
+        t.scope === 'global' || t.business_id == null || Number(t.business_id) === bizId
+      );
       return { items };
     } catch (err) {
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
-        const filtered = Array.from(devTrunks.values()).filter(t => t.business_id === businessId);
+      if (!err.status && process.env.NODE_ENV !== 'production' && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+        const filtered = Array.from(devTrunks.values()).filter(t => t.scope === 'global' || Number(t.business_id) === bizId);
         return { items: filtered, _dev_mode: true };
       }
       throw err;
@@ -146,12 +121,26 @@ class SipTrunkService {
    * Get single SIP trunk details.
    */
   async getTrunk(token, trunkId, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     try {
-      return await sipTrunkRepository.fetchTrunkById(token, trunkId);
+      const trunk = await sipTrunkRepository.fetchTrunkById(token, trunkId);
+      if (
+        trunk
+        && trunk.scope !== 'global'
+        && trunk.business_id !== undefined
+        && trunk.business_id !== null
+        && Number(trunk.business_id) !== bizId
+      ) {
+        const notFound = new Error(`SIP Trunk #${trunkId} not found.`);
+        notFound.status = 404;
+        throw notFound;
+      }
+      return trunk;
     } catch (err) {
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      if (err.status) throw err;
+      if (process.env.NODE_ENV !== 'production' && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
         const trunk = devTrunks.get(String(trunkId));
-        if (trunk && trunk.business_id === businessId) {
+        if (trunk && (trunk.scope === 'global' || Number(trunk.business_id) === bizId)) {
           return trunk;
         }
         const notFound = new Error(`SIP Trunk #${trunkId} not found.`);
@@ -165,45 +154,59 @@ class SipTrunkService {
   /**
    * Create a new SIP trunk.
    */
-  async createTrunk(token, payload = {}, actor = {}, businessId = 1) {
+  async createTrunk(token, payload = {}, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const cleanPayload = pickAllowed(payload, ALLOWED_TRUNK_FIELDS);
-    // Validate required fields
-    if (!cleanPayload.name) {
+    if (actor.role !== 'superuser') {
+      cleanPayload.scope = 'business';
+    }
+    if (typeof cleanPayload.name !== 'string' || !cleanPayload.name.trim()) {
       const err = new Error('Trunk name is required.');
       err.status = 400;
       throw err;
     }
-    if (!cleanPayload.host) {
+    if (typeof cleanPayload.host !== 'string' || !cleanPayload.host.trim()) {
       const err = new Error('Carrier host or IP address is required.');
       err.status = 400;
       throw err;
+    }
+    if (cleanPayload.port !== undefined) {
+      const p = Number(cleanPayload.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) {
+        const err = new Error('SIP port must be an integer between 1 and 65535.');
+        err.status = 400;
+        throw err;
+      }
+      cleanPayload.port = p;
     }
 
     try {
       const created = await sipTrunkRepository.createTrunk(token, {
         ...cleanPayload,
-        business_id: businessId
+        name: cleanPayload.name.trim(),
+        host: cleanPayload.host.trim(),
+        business_id: bizId
       });
 
-      await logService.logSuccess(`SIP Trunk created: "${cleanPayload.name}" (${cleanPayload.host}) by ${actor.email || 'vendor'}.`, {
-        business_id: businessId,
-        context: { trunk_id: created.id, name: cleanPayload.name }
+      await logService.logSuccess(`SIP Trunk created: "${cleanPayload.name.trim()}" (${cleanPayload.host.trim()}) by ${actor.email || 'vendor'}.`, {
+        business_id: bizId,
+        context: { trunk_id: created.id, name: cleanPayload.name.trim() }
       });
 
       return created;
     } catch (err) {
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      if (!err.status && process.env.NODE_ENV !== 'production' && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
         const id = Date.now();
         const fakeTrunk = {
           id,
-          business_id: businessId,
-          name: cleanPayload.name,
+          business_id: bizId,
+          name: cleanPayload.name.trim(),
           carrier: cleanPayload.carrier || 'Generic Carrier',
-          host: cleanPayload.host,
+          host: cleanPayload.host.trim(),
           port: cleanPayload.port || 5060,
           transport: cleanPayload.transport || 'transport-udp',
           username: cleanPayload.username || null,
-          scope: 'business',
+          scope: cleanPayload.scope || 'business',
           is_active: 1,
           status: 'registered',
           latency_ms: 22,
@@ -219,21 +222,40 @@ class SipTrunkService {
   /**
    * Update an existing SIP trunk.
    */
-  async updateTrunk(token, trunkId, payload = {}, actor = {}, businessId = 1) {
+  async updateTrunk(token, trunkId, payload = {}, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    const existingTrunk = await this.getTrunk(token, trunkId, bizId);
+    if (existingTrunk && existingTrunk.scope === 'global' && actor.role !== 'superuser') {
+      const forbidden = new Error('Forbidden: Cannot modify global platform SIP trunk.');
+      forbidden.status = 403;
+      throw forbidden;
+    }
     const cleanPayload = pickAllowed(payload, ALLOWED_TRUNK_FIELDS);
+    if (actor.role !== 'superuser') {
+      delete cleanPayload.scope;
+    }
+    if (cleanPayload.port !== undefined) {
+      const p = Number(cleanPayload.port);
+      if (!Number.isInteger(p) || p < 1 || p > 65535) {
+        const err = new Error('SIP port must be an integer between 1 and 65535.');
+        err.status = 400;
+        throw err;
+      }
+      cleanPayload.port = p;
+    }
     try {
       const updated = await sipTrunkRepository.updateTrunk(token, trunkId, cleanPayload);
 
       await logService.logSuccess(`SIP Trunk #${trunkId} updated by ${actor.email || 'vendor'}.`, {
-        business_id: businessId,
-        context: { trunk_id: trunkId, updates: cleanPayload }
+        business_id: bizId,
+        context: { trunk_id: trunkId, updates: Object.keys(cleanPayload) }
       });
 
       return updated;
     } catch (err) {
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      if (!err.status && process.env.NODE_ENV !== 'production' && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
         const existing = devTrunks.get(String(trunkId));
-        if (!existing || existing.business_id !== businessId) {
+        if (!existing || Number(existing.business_id) !== bizId) {
           const notFound = new Error(`SIP Trunk #${trunkId} not found.`);
           notFound.status = 404;
           throw notFound;
@@ -249,18 +271,25 @@ class SipTrunkService {
   /**
    * Delete a SIP trunk.
    */
-  async deleteTrunk(token, trunkId, actor = {}, businessId = 1) {
+  async deleteTrunk(token, trunkId, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    const existingTrunk = await this.getTrunk(token, trunkId, bizId);
+    if (existingTrunk && existingTrunk.scope === 'global' && actor.role !== 'superuser') {
+      const forbidden = new Error('Forbidden: Cannot delete global platform SIP trunk.');
+      forbidden.status = 403;
+      throw forbidden;
+    }
     try {
       const result = await sipTrunkRepository.deleteTrunk(token, trunkId);
 
       await logService.logSuccess(`SIP Trunk #${trunkId} removed by ${actor.email || 'vendor'}.`, {
-        business_id: businessId,
+        business_id: bizId,
         context: { trunk_id: trunkId }
       });
 
       return result;
     } catch (err) {
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      if (!err.status && process.env.NODE_ENV !== 'production' && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
         devTrunks.delete(String(trunkId));
         return { success: true, message: `SIP Trunk #${trunkId} deleted (dev mode).` };
       }
@@ -271,7 +300,8 @@ class SipTrunkService {
   /**
    * Test connectivity of a SIP trunk.
    */
-  async testTrunk(token, trunkId) {
+  async testTrunk(token, trunkId, businessId = null) {
+    await this.getTrunk(token, trunkId, businessId);
     try {
       return await sipTrunkRepository.testTrunk(token, trunkId);
     } catch (err) {
@@ -291,7 +321,13 @@ class SipTrunkService {
   /**
    * Trigger PJSIP reload for a SIP trunk.
    */
-  async reloadTrunk(token, trunkId) {
+  async reloadTrunk(token, trunkId, businessId = null, actor = {}) {
+    const existingTrunk = await this.getTrunk(token, trunkId, businessId);
+    if (existingTrunk && existingTrunk.scope === 'global' && actor.role !== 'superuser') {
+      const forbidden = new Error('Forbidden: Cannot reload global platform SIP trunk.');
+      forbidden.status = 403;
+      throw forbidden;
+    }
     try {
       return await sipTrunkRepository.reloadTrunk(token, trunkId);
     } catch (err) {
@@ -309,7 +345,8 @@ class SipTrunkService {
   /**
    * Get realtime AMI details for a specific SIP trunk.
    */
-  async getTrunkStatus(token, trunkId) {
+  async getTrunkStatus(token, trunkId, businessId = null) {
+    await this.getTrunk(token, trunkId, businessId);
     try {
       return await sipTrunkRepository.fetchTrunkStatus(token, trunkId);
     } catch (err) {

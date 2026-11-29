@@ -313,30 +313,56 @@ class OrderRepository {
   /**
    * Requeue an order for a manual call retry.
    */
-  async requeueOrderCall(businessId, orderId) {
+  async requeueOrderCall(businessId, orderId, opts = {}) {
+    const mode = opts.mode || 'retry';
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
 
-      // 1. Re-queue order while preserving prior retry_count so attempt_number keeps incrementing
-      const [orderRes] = await conn.query(`
-        UPDATE \`orders\` 
-        SET \`call_status\` = 'queued', \`next_retry_at\` = NOW() 
-        WHERE \`business_id\` = ? AND \`id\` = ?
-      `, [businessId, orderId]);
-
-      if (orderRes.affectedRows === 0) {
-        throw new Error(`Order #${orderId} not found.`);
+      // 1. Lock call_queue row first (standardizing global lock order: call_queue -> orders)
+      const [queueRows] = await conn.query(
+        'SELECT id, status FROM `call_queue` WHERE `order_id` = ? FOR UPDATE',
+        [orderId]
+      );
+      if (queueRows.length > 0 && queueRows[0].status === 'engaged') {
+        const err = new Error(`Order #${orderId} is currently in an active call and cannot be re-queued.`);
+        err.status = 409;
+        throw err;
       }
 
-      // Fetch order details for queue insertion
-      const [orderRows] = await conn.query(`
-        SELECT customer_phone, resolved_flow_id, retry_count FROM \`orders\` WHERE \`id\` = ?
-      `, [orderId]);
+      // 2. Lock order row and verify valid state transition inside transaction
+      const [orderRows] = await conn.query(
+        'SELECT id, call_status, customer_phone, resolved_flow_id, retry_count FROM `orders` WHERE `business_id` = ? AND `id` = ? FOR UPDATE',
+        [businessId, orderId]
+      );
+
+      if (orderRows.length === 0) {
+        const err = new Error(`Order #${orderId} not found.`);
+        err.status = 404;
+        throw err;
+      }
+
       const o = orderRows[0];
+      if (mode === 'manual') {
+        if (!['no_auto_call', 'pending'].includes(o.call_status)) {
+          const err = new Error(`Order #${orderId} has status '${o.call_status}' and cannot be started as a new manual call.`);
+          err.status = 409;
+          throw err;
+        }
+      } else if (['confirmed', 'cancelled', 'transferred', 'dnc', 'queued', 'calling'].includes(o.call_status)) {
+        const err = new Error(`Order #${orderId} has status '${o.call_status}' and cannot be retried.`);
+        err.status = 409;
+        throw err;
+      }
+
+      await conn.query(
+        "UPDATE `orders` SET `call_status` = 'queued', `next_retry_at` = NOW(), `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?",
+        [businessId, orderId]
+      );
+
       const priorAttempts = Number(o.retry_count || 0);
 
-      // 2. Insert or update call_queue row (preserving attempt_count across retries)
+      // 3. Insert or update call_queue row (preserving attempt_count across retries)
       await conn.query(`
         INSERT INTO \`call_queue\` (\`business_id\`, \`order_id\`, \`customer_phone\`, \`flow_id\`, \`call_id\`, \`db_time\`, \`status\`, \`attempt_count\`, \`next_attempt_at\`)
         VALUES (?, ?, ?, ?, NULL, NULL, 'queued', ?, NOW())
@@ -365,23 +391,41 @@ class OrderRepository {
    * @param {string} [phone] 
    * @returns {Promise<Object|null>}
    */
-  async findOrderByIdentifier(orderIdentifier, phone) {
+  async findOrderByIdentifier(orderIdentifier, phone, opts = {}) {
     if (!orderIdentifier && !phone) return null;
+
+    const businessId = opts.businessId ? parseInt(opts.businessId, 10) : null;
+    const isInternal = Boolean(opts.internalOrderId) && String(orderIdentifier) === String(opts.internalOrderId);
 
     let sql = 'SELECT * FROM `orders` WHERE 1=1';
     const params = [];
 
+    if (businessId && !isNaN(businessId)) {
+      sql += ' AND `business_id` = ?';
+      params.push(businessId);
+    }
+
     if (orderIdentifier) {
-      const isNum = !isNaN(Number(orderIdentifier));
-      if (isNum) {
-        sql += ' AND (id = ? OR external_order_id = ?)';
-        params.push(Number(orderIdentifier), String(orderIdentifier));
+      const idStr = String(orderIdentifier).trim();
+      const isNum = /^\d+$/.test(idStr);
+      if (isInternal && isNum) {
+        sql += ' AND `id` = ?';
+        params.push(Number(idStr));
+      } else if (isNum) {
+        sql += ' AND (`id` = ? OR `external_order_id` = ?)';
+        params.push(Number(idStr), idStr);
       } else {
-        sql += ' AND external_order_id = ?';
-        params.push(String(orderIdentifier));
+        sql += ' AND `external_order_id` = ?';
+        params.push(idStr);
+      }
+      if (phone) {
+        sql += ' ORDER BY (`customer_phone` = ?) DESC, `id` DESC';
+        params.push(phone);
+      } else {
+        sql += ' ORDER BY `id` DESC';
       }
     } else if (phone) {
-      sql += ' AND customer_phone = ? ORDER BY id DESC LIMIT 1';
+      sql += ' AND `customer_phone` = ? ORDER BY `id` DESC';
       params.push(phone);
     }
 
@@ -410,40 +454,51 @@ class OrderRepository {
       );
       const wasEngaged = qRows.length > 0 && qRows[0].status === 'engaged';
 
-      // 2. Update orders table using MySQL clock
-      if (shouldRetry) {
-        await conn.query(`
-          UPDATE \`orders\`
-          SET \`call_status\` = ?,
-              \`retry_count\` = ?,
-              \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
-              \`updated_at\` = NOW()
-          WHERE \`id\` = ?
-        `, [orderCallStatus, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
-      } else {
-        await conn.query(`
-          UPDATE \`orders\`
-          SET \`call_status\` = ?,
-              \`retry_count\` = ?,
-              \`next_retry_at\` = NULL,
-              \`updated_at\` = NOW()
-          WHERE \`id\` = ?
-        `, [orderCallStatus, attemptCount, orderId]);
-      }
+      // 2. Lock orders row to prevent duplicate multi-session callbacks from reverting a terminal status
+      const [ordRows] = await conn.query(
+        'SELECT call_status FROM `orders` WHERE `id` = ? FOR UPDATE',
+        [orderId]
+      );
+      const isAlreadyTerminal = ordRows.length > 0
+        && ['confirmed', 'cancelled', 'transferred', 'dnc'].includes(ordRows[0].call_status);
 
-      // 3. Queue state transition (clear call_id and db_time on retry)
-      if (shouldRetry && qRows.length > 0) {
-        await conn.query(`
-          UPDATE \`call_queue\`
-          SET \`status\` = 'retry',
-              \`call_id\` = NULL,
-              \`db_time\` = NULL,
-              \`attempt_count\` = ?,
-              \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
-              \`updated_at\` = NOW()
-          WHERE \`order_id\` = ?
-        `, [attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
-      } else if (!shouldRetry && qRows.length > 0) {
+      // 3. Update orders and call_queue unless already in a terminal outcome
+      if (!isAlreadyTerminal) {
+        if (shouldRetry) {
+          await conn.query(`
+            UPDATE \`orders\`
+            SET \`call_status\` = ?,
+                \`retry_count\` = ?,
+                \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+                \`updated_at\` = NOW()
+            WHERE \`id\` = ?
+          `, [orderCallStatus, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
+        } else {
+          await conn.query(`
+            UPDATE \`orders\`
+            SET \`call_status\` = ?,
+                \`retry_count\` = ?,
+                \`next_retry_at\` = NULL,
+                \`updated_at\` = NOW()
+            WHERE \`id\` = ?
+          `, [orderCallStatus, attemptCount, orderId]);
+        }
+
+        if (shouldRetry && qRows.length > 0) {
+          await conn.query(`
+            UPDATE \`call_queue\`
+            SET \`status\` = 'retry',
+                \`call_id\` = NULL,
+                \`db_time\` = NULL,
+                \`attempt_count\` = ?,
+                \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+                \`updated_at\` = NOW()
+            WHERE \`order_id\` = ?
+          `, [attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
+        } else if (!shouldRetry && qRows.length > 0) {
+          await conn.query('DELETE FROM `call_queue` WHERE `order_id` = ?', [orderId]);
+        }
+      } else if (qRows.length > 0) {
         await conn.query('DELETE FROM `call_queue` WHERE `order_id` = ?', [orderId]);
       }
 
@@ -473,13 +528,22 @@ class OrderRepository {
    * @param {string} status 
    */
   async updateMerchantCallbackStatus(orderId, status) {
-    await db.query(`
-      UPDATE \`orders\`
-      SET \`callback_status\` = ?,
-          \`callback_sent_at\` = NOW(),
-          \`updated_at\` = NOW()
-      WHERE \`id\` = ?
-    `, [status, orderId]);
+    if (status === 'sent') {
+      await db.query(`
+        UPDATE \`orders\`
+        SET \`callback_status\` = ?,
+            \`callback_sent_at\` = NOW(),
+            \`updated_at\` = NOW()
+        WHERE \`id\` = ?
+      `, [status, orderId]);
+    } else {
+      await db.query(`
+        UPDATE \`orders\`
+        SET \`callback_status\` = ?,
+            \`updated_at\` = NOW()
+        WHERE \`id\` = ?
+      `, [status, orderId]);
+    }
   }
 
   /**

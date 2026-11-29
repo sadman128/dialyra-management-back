@@ -9,6 +9,7 @@ const crypto = require('crypto');
 const settingsRepository = require('./repository');
 const logService = require('../log/service');
 const { validateSafeWebhookUrl } = require('../utils/urlSecurity');
+const { normalizePhone } = require('../utils/phoneNormalizer');
 
 class BusinessSettingsService {
   /**
@@ -131,8 +132,16 @@ class BusinessSettingsService {
       updates.default_country_code = code;
     }
 
-    if (payload.timezone !== undefined && payload.timezone.trim()) {
-      updates.timezone = payload.timezone.trim();
+    if (payload.timezone !== undefined && String(payload.timezone).trim()) {
+      const tz = String(payload.timezone).trim();
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: tz });
+      } catch (_) {
+        const err = new Error(`Invalid IANA timezone '${tz}'.`);
+        err.status = 400;
+        throw err;
+      }
+      updates.timezone = tz;
     }
 
     if (payload.domain !== undefined) {
@@ -268,14 +277,16 @@ class BusinessSettingsService {
       }
     }
 
-    const toSql = (str) => (str.length === 5 ? `${str}:00` : str.substring(0, 8));
+    const toHHMM = (mins) => `${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}`;
+    const startHHMM = toHHMM(startMin);
+    const endHHMM = toHHMM(endMin);
     return {
       id: raw.id,
       name,
-      start_time: startRaw.substring(0, 5),
-      end_time: endRaw.substring(0, 5),
-      start_time_sql: toSql(startRaw),
-      end_time_sql: toSql(endRaw),
+      start_time: startHHMM,
+      end_time: endHHMM,
+      start_time_sql: `${startHHMM}:00`,
+      end_time_sql: `${endHHMM}:00`,
       startMin,
       endMin,
       active_days,
@@ -467,8 +478,16 @@ class BusinessSettingsService {
       throw err;
     }
 
+    const settings = await settingsRepository.getSettings(businessId);
+    const defaultCountryCode = settings?.default_country_code || '+880';
     const cleanPhone = phone.trim();
-    const normalized = cleanPhone.startsWith('+') ? cleanPhone : `+880${cleanPhone.replace(/^0/, '')}`;
+    const normalized = normalizePhone(cleanPhone, defaultCountryCode) || cleanPhone;
+    const digitsOnly = normalized.replace(/\D/g, '');
+    if (digitsOnly.length < 6 || digitsOnly.length > 15) {
+      const err = new Error('Valid phone number (6-15 digits) is required for DNC suppression.');
+      err.status = 400;
+      throw err;
+    }
     const existing = await settingsRepository.findDncMatch(businessId, normalized);
     if (existing) {
       const dncList = await settingsRepository.getDncList(businessId);

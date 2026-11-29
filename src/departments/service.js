@@ -8,6 +8,10 @@
 
 const departmentsRepository = require('./repository');
 const logService = require('../log/service');
+const agentsService = require('../agents/service');
+const { sanitizeId, pickAllowed } = require('../utils/validation');
+
+const VALID_STRATEGIES = new Set(['round_robin', 'simultaneous', 'least_recent', 'sequential', 'least_busy']);
 
 const devDepartments = new Map([
   [1, {
@@ -33,28 +37,40 @@ const devDepartments = new Map([
 ]);
 
 class DepartmentsService {
+  _requireBusinessId(businessId) {
+    const id = sanitizeId(businessId);
+    if (!id) {
+      const err = new Error('Valid business context is required.');
+      err.status = 403;
+      throw err;
+    }
+    return id;
+  }
+
   /**
    * List all departments for the active business.
    */
   async listDepartments(businessId, token) {
-    const remote = await departmentsRepository.fetchDepartments(businessId, token);
+    const bizId = this._requireBusinessId(businessId);
+    const remote = await departmentsRepository.fetchDepartments(bizId, token);
     if (remote && Array.isArray(remote.items)) {
       return remote;
     }
 
     // Graceful fallback during dev when Main Engine is disconnected
     return {
-      items: Array.from(devDepartments.values()).filter(d => Number(d.business_id) === Number(businessId))
+      items: Array.from(devDepartments.values()).filter(d => Number(d.business_id) === bizId)
     };
   }
 
   /**
    * Get single department by ID.
    */
-  async getDepartment(departmentId, token, businessId = null) {
+  async getDepartment(departmentId, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const remote = await departmentsRepository.fetchDepartmentById(departmentId, token);
     if (remote) {
-      if (businessId && remote.business_id !== undefined && Number(remote.business_id) !== Number(businessId)) {
+      if (remote.business_id !== undefined && Number(remote.business_id) !== bizId) {
         const err = new Error(`Department #${departmentId} not found.`);
         err.status = 404;
         throw err;
@@ -63,7 +79,7 @@ class DepartmentsService {
     }
 
     const found = devDepartments.get(Number(departmentId)) || Array.from(devDepartments.values()).find(d => String(d.id) === String(departmentId));
-    if (!found || (businessId && Number(found.business_id) !== Number(businessId))) {
+    if (!found || Number(found.business_id) !== bizId) {
       const err = new Error(`Department #${departmentId} not found.`);
       err.status = 404;
       throw err;
@@ -75,21 +91,28 @@ class DepartmentsService {
    * Create a new department in Main Engine.
    */
   async createDepartment(businessId, payload = {}, token, actor = {}) {
-    if (!payload.name || !payload.name.trim()) {
+    const bizId = this._requireBusinessId(businessId);
+    if (typeof payload.name !== 'string' || !payload.name.trim()) {
       const err = new Error('Department name is required.');
+      err.status = 400;
+      throw err;
+    }
+    const strategy = payload.strategy ? String(payload.strategy).trim() : 'least_busy';
+    if (!VALID_STRATEGIES.has(strategy)) {
+      const err = new Error(`Invalid routing strategy '${strategy}'.`);
       err.status = 400;
       throw err;
     }
 
     const body = {
-      business_id: businessId,
+      business_id: bizId,
       name: payload.name.trim(),
-      description: payload.description || '',
+      description: typeof payload.description === 'string' ? payload.description : '',
       status: payload.status || 'active',
-      strategy: payload.strategy || 'least_busy',
+      strategy,
       metadata: payload.metadata || {
         queue_number: payload.queueNumber || '4003',
-        timeout: parseInt(payload.timeout, 10) || 30,
+        timeout: Math.max(5, Math.min(300, parseInt(payload.timeout, 10) || 30)),
         fallback: payload.fallback || 'voicemail'
       }
     };
@@ -105,8 +128,8 @@ class DepartmentsService {
 
     devDepartments.set(result.id, result);
 
-    await logService.logSuccess(`Department '${result.name}' (ID #${result.id}) created for business #${businessId} by ${actor.email || 'vendor'}.`, {
-      business_id: businessId,
+    await logService.logSuccess(`Department '${result.name}' (ID #${result.id}) created for business #${bizId} by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { department_id: result.id, name: result.name }
     });
 
@@ -116,22 +139,21 @@ class DepartmentsService {
   /**
    * Update department in Main Engine.
    */
-  async updateDepartment(departmentId, payload = {}, token, actor = {}, businessId = null) {
-    const { pickAllowed } = require('../utils/validation');
+  async updateDepartment(departmentId, payload = {}, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const cleanPayload = pickAllowed(payload, ['name', 'description', 'status', 'strategy', 'metadata']);
-    const existing = devDepartments.get(Number(departmentId));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Department #${departmentId} not found.`);
-      err.status = 404;
+    if (cleanPayload.name !== undefined && (typeof cleanPayload.name !== 'string' || !cleanPayload.name.trim())) {
+      const err = new Error('Department name must be a non-empty string.');
+      err.status = 400;
       throw err;
     }
+    if (cleanPayload.strategy !== undefined && !VALID_STRATEGIES.has(String(cleanPayload.strategy).trim())) {
+      const err = new Error(`Invalid routing strategy '${cleanPayload.strategy}'.`);
+      err.status = 400;
+      throw err;
+    }
+    const existing = await this.getDepartment(departmentId, token, bizId);
     const remote = await departmentsRepository.updateDepartment(departmentId, cleanPayload, token);
-
-    if (!remote && (!existing || (businessId && Number(existing.business_id) !== Number(businessId)))) {
-      const err = new Error(`Department #${departmentId} not found.`);
-      err.status = 404;
-      throw err;
-    }
 
     const result = remote || {
       ...existing,
@@ -141,11 +163,13 @@ class DepartmentsService {
       updated_at: new Date().toISOString()
     };
 
-    if (existing && (!businessId || Number(existing.business_id) === Number(businessId))) {
-      Object.assign(existing, cleanPayload, { updated_at: new Date().toISOString() });
+    const devExisting = devDepartments.get(Number(departmentId));
+    if (devExisting && Number(devExisting.business_id) === bizId) {
+      Object.assign(devExisting, cleanPayload, { updated_at: new Date().toISOString() });
     }
 
     await logService.logSuccess(`Department #${departmentId} updated by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { department_id: departmentId, updates: cleanPayload }
     });
 
@@ -155,18 +179,15 @@ class DepartmentsService {
   /**
    * Delete department in Main Engine.
    */
-  async deleteDepartment(departmentId, token, actor = {}, businessId = null) {
-    const existing = devDepartments.get(Number(departmentId));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Department #${departmentId} not found.`);
-      err.status = 404;
-      throw err;
-    }
+  async deleteDepartment(departmentId, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    await this.getDepartment(departmentId, token, bizId);
     const remote = await departmentsRepository.deleteDepartment(departmentId, token);
 
     devDepartments.delete(Number(departmentId));
 
     await logService.logSuccess(`Department #${departmentId} deleted by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { department_id: departmentId }
     });
 
@@ -176,7 +197,9 @@ class DepartmentsService {
   /**
    * List agents mapped to a department.
    */
-  async listDepartmentAgents(departmentId, token) {
+  async listDepartmentAgents(departmentId, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    await this.getDepartment(departmentId, token, bizId);
     const remote = await departmentsRepository.fetchDepartmentAgents(departmentId, token);
     return remote || { items: [] };
   }
@@ -184,16 +207,21 @@ class DepartmentsService {
   /**
    * Assign an agent to a department.
    */
-  async addAgentToDepartment(departmentId, payload = {}, token) {
-    if (!payload.agent_id) {
-      const err = new Error('agent_id is required.');
+  async addAgentToDepartment(departmentId, payload = {}, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    const agentId = sanitizeId(payload.agent_id);
+    if (!agentId) {
+      const err = new Error('agent_id must be a positive integer.');
       err.status = 400;
       throw err;
     }
 
+    await this.getDepartment(departmentId, token, bizId);
+    await agentsService.getAgent(agentId, token, bizId);
+
     const body = {
-      agent_id: Number(payload.agent_id),
-      priority: Number(payload.priority || 1),
+      agent_id: agentId,
+      priority: Math.max(1, parseInt(payload.priority, 10) || 1),
       is_active: payload.is_active !== undefined ? Boolean(payload.is_active) : true
     };
 
@@ -201,22 +229,31 @@ class DepartmentsService {
 
     return remote || {
       department_id: Number(departmentId),
-      agent_id: Number(payload.agent_id),
-      priority: Number(payload.priority || 1),
-      is_active: true
+      agent_id: agentId,
+      priority: body.priority,
+      is_active: body.is_active
     };
   }
 
   /**
    * Remove an agent from a department.
    */
-  async removeAgentFromDepartment(departmentId, agentId, token) {
-    const remote = await departmentsRepository.removeAgentFromDepartment(departmentId, agentId, token);
+  async removeAgentFromDepartment(departmentId, agentId, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    const aid = sanitizeId(agentId);
+    if (!aid) {
+      const err = new Error('agent_id must be a positive integer.');
+      err.status = 400;
+      throw err;
+    }
+    await this.getDepartment(departmentId, token, bizId);
+    await agentsService.getAgent(aid, token, bizId);
+    const remote = await departmentsRepository.removeAgentFromDepartment(departmentId, aid, token);
 
     return remote || {
       message: 'Agent removed from department',
       department_id: Number(departmentId),
-      agent_id: Number(agentId)
+      agent_id: aid
     };
   }
 }

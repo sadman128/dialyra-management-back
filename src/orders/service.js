@@ -296,7 +296,7 @@ class OrderService {
       err.status = 400;
       throw err;
     }
-    await orderRepository.requeueOrderCall(businessId, orderId);
+    await orderRepository.requeueOrderCall(businessId, orderId, { mode: 'manual' });
     await logService.logSuccess(`Manual call queued for Order #${orderId} (${order.external_order_id}).`, {
       business_id: businessId,
       context: { order_id: orderId, external_order_id: order.external_order_id }
@@ -319,13 +319,13 @@ class OrderService {
       err.status = 404;
       throw err;
     }
-    if (['confirmed', 'cancelled', 'dnc', 'queued', 'calling'].includes(order.call_status)) {
+    if (['confirmed', 'cancelled', 'transferred', 'dnc', 'queued', 'calling'].includes(order.call_status)) {
       const err = new Error(`Order #${orderId} has status '${order.call_status}' and cannot be retried.`);
       err.status = 400;
       throw err;
     }
 
-    await orderRepository.requeueOrderCall(businessId, orderId);
+    await orderRepository.requeueOrderCall(businessId, orderId, { mode: 'retry' });
     await logService.logSuccess(`Manual call retry scheduled for Order #${orderId}.`, {
       business_id: businessId,
       context: { order_id: orderId }
@@ -346,8 +346,8 @@ class OrderService {
    * @param {string} [phone] 
    * @returns {Promise<Object|null>}
    */
-  async findOrder(orderIdentifier, phone) {
-    return await orderRepository.findOrderByIdentifier(orderIdentifier, phone);
+  async findOrder(orderIdentifier, phone, opts = {}) {
+    return await orderRepository.findOrderByIdentifier(orderIdentifier, phone, opts);
   }
 
   /**

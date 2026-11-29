@@ -10,6 +10,57 @@ const { parseOptionalIsoDate } = require('../utils/validation');
 
 class CallHistoryRepository {
   /**
+   * Build shared WHERE clause and bound params for call history queries.
+   *
+   * @param {number} businessId
+   * @param {Object} filters
+   * @returns {{ whereSql: string, params: Array<any> }}
+   */
+  _buildFilterWhere(businessId, { status, response, search, startDate, endDate } = {}) {
+    let whereSql = 'WHERE ch.`business_id` = ?';
+    const params = [businessId];
+
+    if (status && status !== 'all') {
+      const s = String(status).toLowerCase().trim();
+      if (s === 'confirmed' || s === 'cancelled' || s === 'transferred') {
+        whereSql += ' AND ch.`customer_response` = ?';
+        params.push(s);
+      } else if (s === 'failed') {
+        whereSql += " AND ch.`call_status` IN ('no_answer', 'busy', 'failed')";
+      } else {
+        whereSql += ' AND ch.`call_status` = ?';
+        params.push(s);
+      }
+    }
+
+    if (response) {
+      whereSql += ' AND ch.`customer_response` = ?';
+      params.push(response);
+    }
+
+    if (search && search.trim()) {
+      const q = `%${search.trim()}%`;
+      whereSql += ' AND (o.`customer_name` LIKE ? OR o.`customer_phone` LIKE ? OR o.`external_order_id` LIKE ? OR ch.`call_session_id` LIKE ?)';
+      params.push(q, q, q, q);
+    }
+
+    const validStart = parseOptionalIsoDate(startDate, 'startDate');
+    const validEnd = parseOptionalIsoDate(endDate, 'endDate');
+
+    if (validStart) {
+      whereSql += ' AND ch.`created_at` >= ?';
+      params.push(validStart);
+    }
+
+    if (validEnd) {
+      whereSql += ' AND ch.`created_at` <= ?';
+      params.push(validEnd);
+    }
+
+    return { whereSql, params };
+  }
+
+  /**
    * List paginated call records with filtering and search.
    * 
    * @param {number} businessId 
@@ -21,7 +72,15 @@ class CallHistoryRepository {
     const validLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
     const offset = (validPage - 1) * validLimit;
 
-    let sql = `
+    const { whereSql, params } = this._buildFilterWhere(businessId, {
+      status,
+      response,
+      search,
+      startDate,
+      endDate,
+    });
+
+    const sql = `
       SELECT 
         ch.id,
         ch.business_id,
@@ -44,44 +103,11 @@ class CallHistoryRepository {
         COUNT(*) OVER() AS full_count
       FROM \`call_history\` ch
       LEFT JOIN \`orders\` o ON ch.order_id = o.id
-      WHERE ch.\`business_id\` = ?
+      ${whereSql}
+      ORDER BY ch.\`id\` DESC LIMIT ? OFFSET ?
     `;
 
-    const params = [businessId];
-
-    if (status) {
-      sql += ' AND ch.`call_status` = ?';
-      params.push(status);
-    }
-
-    if (response) {
-      sql += ' AND ch.`customer_response` = ?';
-      params.push(response);
-    }
-
-    if (search && search.trim()) {
-      const q = `%${search.trim()}%`;
-      sql += ' AND (o.`customer_name` LIKE ? OR o.`customer_phone` LIKE ? OR o.`external_order_id` LIKE ? OR ch.`call_session_id` LIKE ?)';
-      params.push(q, q, q, q);
-    }
-
-    const validStart = parseOptionalIsoDate(startDate, 'startDate');
-    const validEnd = parseOptionalIsoDate(endDate, 'endDate');
-
-    if (validStart) {
-      sql += ' AND ch.`created_at` >= ?';
-      params.push(validStart);
-    }
-
-    if (validEnd) {
-      sql += ' AND ch.`created_at` <= ?';
-      params.push(validEnd);
-    }
-
-    sql += ' ORDER BY ch.`id` DESC LIMIT ? OFFSET ?';
-    params.push(validLimit, offset);
-
-    const [rows] = await db.query(sql, params);
+    const [rows] = await db.query(sql, [...params, validLimit, offset]);
     let total = 0;
     if (rows && rows.length > 0) {
       total = Number(rows[0].full_count || 0);
@@ -100,46 +126,23 @@ class CallHistoryRepository {
    * @returns {Promise<number>}
    */
   async countCalls(businessId, { status, response, search, startDate, endDate } = {}) {
-    let sql = `
+    const { whereSql, params } = this._buildFilterWhere(businessId, {
+      status,
+      response,
+      search,
+      startDate,
+      endDate,
+    });
+
+    const sql = `
       SELECT COUNT(*) as total
       FROM \`call_history\` ch
       LEFT JOIN \`orders\` o ON ch.order_id = o.id
-      WHERE ch.\`business_id\` = ?
+      ${whereSql}
     `;
 
-    const params = [businessId];
-
-    if (status) {
-      sql += ' AND ch.`call_status` = ?';
-      params.push(status);
-    }
-
-    if (response) {
-      sql += ' AND ch.`customer_response` = ?';
-      params.push(response);
-    }
-
-    if (search && search.trim()) {
-      const q = `%${search.trim()}%`;
-      sql += ' AND (o.`customer_name` LIKE ? OR o.`customer_phone` LIKE ? OR o.`external_order_id` LIKE ? OR ch.`call_session_id` LIKE ?)';
-      params.push(q, q, q, q);
-    }
-
-    const validStart = parseOptionalIsoDate(startDate, 'startDate');
-    const validEnd = parseOptionalIsoDate(endDate, 'endDate');
-
-    if (validStart) {
-      sql += ' AND ch.`created_at` >= ?';
-      params.push(validStart);
-    }
-
-    if (validEnd) {
-      sql += ' AND ch.`created_at` <= ?';
-      params.push(validEnd);
-    }
-
     const [rows] = await db.query(sql, params);
-    return rows[0].total;
+    return Number(rows?.[0]?.total || 0);
   }
 
   /**
@@ -234,7 +237,11 @@ class CallHistoryRepository {
         SUM(CASE WHEN \`call_status\` = 'failed' THEN 1 ELSE 0 END) AS failed_calls,
         AVG(CASE WHEN \`call_status\` = 'completed' THEN \`duration_seconds\` ELSE 0 END) AS avg_duration_seconds,
         SUM(\`duration_seconds\`) AS total_duration_seconds,
-        SUM(CASE WHEN DATE(\`created_at\`) = CURDATE() THEN 1 ELSE 0 END) AS today_calls
+        SUM(CASE WHEN DATE(\`created_at\`) = CURDATE() THEN 1 ELSE 0 END) AS today_calls,
+        COALESCE(SUM(\`cost_amount\`), 0) AS total_cost,
+        COALESCE(SUM(CASE WHEN DATE(\`created_at\`) = CURDATE() THEN \`cost_amount\` ELSE 0 END), 0) AS today_cost,
+        COALESCE(SUM(CASE WHEN YEAR(\`created_at\`) = YEAR(CURDATE()) AND MONTH(\`created_at\`) = MONTH(CURDATE()) THEN \`cost_amount\` ELSE 0 END), 0) AS month_cost,
+        SUM(CASE WHEN \`cost_amount\` > 0 OR \`duration_seconds\` > 0 THEN 1 ELSE 0 END) AS billed_calls
       FROM \`call_history\`
       WHERE \`business_id\` = ?
     `, [businessId]);
@@ -243,6 +250,8 @@ class CallHistoryRepository {
     const total = Number(s.total_calls || 0);
     const confirmed = Number(s.confirmed_calls || 0);
     const confirmationRate = total > 0 ? Number(((confirmed / total) * 100).toFixed(1)) : 0.0;
+    const totalCost = Number(s.total_cost || 0);
+    const billedCalls = Number(s.billed_calls || 0);
 
     return {
       total_calls: total,
@@ -255,7 +264,12 @@ class CallHistoryRepository {
       confirmation_rate: confirmationRate,
       average_duration_seconds: Math.round(Number(s.avg_duration_seconds || 0)),
       total_duration_seconds: Number(s.total_duration_seconds || 0),
-      today_calls: Number(s.today_calls || 0)
+      today_calls: Number(s.today_calls || 0),
+      total_cost: totalCost,
+      today_cost: Number(s.today_cost || 0),
+      month_cost: Number(s.month_cost || 0),
+      billed_calls: billedCalls,
+      avg_cost_per_call: billedCalls > 0 ? totalCost / billedCalls : 0
     };
   }
 

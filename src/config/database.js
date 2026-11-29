@@ -96,16 +96,18 @@ class DatabaseConnection {
   }
 }
 
-// Instantiate and freeze the global singleton instance
-const dbSingleton = DatabaseConnection.getInstance();
+// Instantiate initial global singleton instance
+DatabaseConnection.getInstance();
 
-// Export the singleton instance with backward-compatible functions and class export
+// Delegate exported helpers dynamically so re-initialization after close() never uses a stale pool
 module.exports = {
   DatabaseConnection,
   getInstance: () => DatabaseConnection.getInstance(),
-  pool: dbSingleton.pool,
-  query: (sql, params) => dbSingleton.query(sql, params),
-  getConnection: () => dbSingleton.getConnection(),
-  checkHealth: () => dbSingleton.checkHealth(),
-  close: () => dbSingleton.close()
+  get pool() {
+    return DatabaseConnection.getInstance().pool;
+  },
+  query: (sql, params) => DatabaseConnection.getInstance().query(sql, params),
+  getConnection: () => DatabaseConnection.getInstance().getConnection(),
+  checkHealth: () => DatabaseConnection.getInstance().checkHealth(),
+  close: () => DatabaseConnection.getInstance().close()
 };

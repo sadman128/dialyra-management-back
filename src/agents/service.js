@@ -8,6 +8,7 @@
 
 const agentsRepository = require('./repository');
 const logService = require('../log/service');
+const { sanitizeId, pickAllowed } = require('../utils/validation');
 
 const devAgents = new Map([
   [1, {
@@ -52,28 +53,40 @@ const devAgents = new Map([
 ]);
 
 class AgentsService {
+  _requireBusinessId(businessId) {
+    const id = sanitizeId(businessId);
+    if (!id) {
+      const err = new Error('Valid business context is required.');
+      err.status = 403;
+      throw err;
+    }
+    return id;
+  }
+
   /**
    * List all agents for the active business.
    */
   async listAgents(businessId, token) {
-    const remote = await agentsRepository.fetchAgents(businessId, token);
+    const bizId = this._requireBusinessId(businessId);
+    const remote = await agentsRepository.fetchAgents(bizId, token);
     if (remote && Array.isArray(remote.items)) {
       return remote;
     }
 
     // Graceful fallback for local dev when Main Engine is disconnected
     return {
-      items: Array.from(devAgents.values()).filter(a => Number(a.business_id) === Number(businessId))
+      items: Array.from(devAgents.values()).filter(a => Number(a.business_id) === bizId)
     };
   }
 
   /**
    * Get single agent by ID.
    */
-  async getAgent(agentId, token, businessId = null) {
+  async getAgent(agentId, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const remote = await agentsRepository.fetchAgentById(agentId, token);
     if (remote) {
-      if (businessId && remote.business_id !== undefined && Number(remote.business_id) !== Number(businessId)) {
+      if (remote.business_id !== undefined && Number(remote.business_id) !== bizId) {
         const err = new Error(`Agent #${agentId} not found.`);
         err.status = 404;
         throw err;
@@ -82,7 +95,7 @@ class AgentsService {
     }
 
     const found = devAgents.get(Number(agentId)) || Array.from(devAgents.values()).find(a => String(a.id) === String(agentId));
-    if (!found || (businessId && Number(found.business_id) !== Number(businessId))) {
+    if (!found || Number(found.business_id) !== bizId) {
       const err = new Error(`Agent #${agentId} not found.`);
       err.status = 404;
       throw err;
@@ -94,22 +107,29 @@ class AgentsService {
    * Create an agent in Main Engine.
    */
   async createAgent(businessId, payload = {}, token, actor = {}) {
-    if (!payload.name || !payload.name.trim()) {
+    const bizId = this._requireBusinessId(businessId);
+    if (typeof payload.name !== 'string' || !payload.name.trim()) {
       const err = new Error('Agent name is required.');
+      err.status = 400;
+      throw err;
+    }
+    const maxCalls = payload.max_concurrent_calls !== undefined ? parseInt(payload.max_concurrent_calls, 10) : 1;
+    if (Number.isNaN(maxCalls) || maxCalls < 1 || maxCalls > 20) {
+      const err = new Error('max_concurrent_calls must be between 1 and 20.');
       err.status = 400;
       throw err;
     }
 
     const body = {
-      business_id: businessId,
-      user_id: payload.user_id || actor.id || 1,
+      business_id: bizId,
+      user_id: actor.id,
       name: payload.name.trim(),
-      email: payload.email ? payload.email.trim() : `agent_${Date.now()}@store.com`,
-      phone: payload.phone || null,
+      email: (typeof payload.email === 'string' && payload.email.trim()) ? payload.email.trim() : `agent_${Date.now()}@store.com`,
+      phone: typeof payload.phone === 'string' ? payload.phone.trim() || null : null,
       sip_extension: payload.sip_extension || payload.extension || null,
       status: payload.status || 'active',
       availability_status: payload.availability_status || 'offline',
-      max_concurrent_calls: parseInt(payload.max_concurrent_calls, 10) || 1,
+      max_concurrent_calls: maxCalls,
       skills: payload.skills || {},
       metadata: payload.metadata || {
         role: payload.role || 'Support Agent',
@@ -128,8 +148,8 @@ class AgentsService {
 
     devAgents.set(result.id, result);
 
-    await logService.logSuccess(`Agent '${result.name}' (ID #${result.id}, Ext: ${result.sip_extension || 'N/A'}) created for business #${businessId} by ${actor.email || 'vendor'}.`, {
-      business_id: businessId,
+    await logService.logSuccess(`Agent '${result.name}' (ID #${result.id}, Ext: ${result.sip_extension || 'N/A'}) created for business #${bizId} by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { agent_id: result.id, name: result.name }
     });
 
@@ -139,22 +159,16 @@ class AgentsService {
   /**
    * Update agent in Main Engine.
    */
-  async updateAgent(agentId, payload = {}, token, actor = {}, businessId = null) {
-    const { pickAllowed } = require('../utils/validation');
+  async updateAgent(agentId, payload = {}, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const cleanPayload = pickAllowed(payload, ['name', 'email', 'phone', 'sip_extension', 'status', 'availability_status', 'max_concurrent_calls', 'skills', 'metadata']);
-    const existing = devAgents.get(Number(agentId));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Agent #${agentId} not found.`);
-      err.status = 404;
+    if (cleanPayload.name !== undefined && (typeof cleanPayload.name !== 'string' || !cleanPayload.name.trim())) {
+      const err = new Error('Agent name must be a non-empty string.');
+      err.status = 400;
       throw err;
     }
+    const existing = await this.getAgent(agentId, token, bizId);
     const remote = await agentsRepository.updateAgent(agentId, cleanPayload, token);
-
-    if (!remote && (!existing || (businessId && Number(existing.business_id) !== Number(businessId)))) {
-      const err = new Error(`Agent #${agentId} not found.`);
-      err.status = 404;
-      throw err;
-    }
 
     const result = remote || {
       ...existing,
@@ -164,11 +178,13 @@ class AgentsService {
       updated_at: new Date().toISOString()
     };
 
-    if (existing && (!businessId || Number(existing.business_id) === Number(businessId))) {
-      Object.assign(existing, cleanPayload, { updated_at: new Date().toISOString() });
+    const devExisting = devAgents.get(Number(agentId));
+    if (devExisting && Number(devExisting.business_id) === bizId) {
+      Object.assign(devExisting, cleanPayload, { updated_at: new Date().toISOString() });
     }
 
     await logService.logSuccess(`Agent #${agentId} updated by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { agent_id: agentId, updates: cleanPayload }
     });
 
@@ -178,18 +194,15 @@ class AgentsService {
   /**
    * Delete/deactivate agent in Main Engine.
    */
-  async deleteAgent(agentId, token, actor = {}, businessId = null) {
-    const existing = devAgents.get(Number(agentId));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Agent #${agentId} not found.`);
-      err.status = 404;
-      throw err;
-    }
+  async deleteAgent(agentId, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    await this.getAgent(agentId, token, bizId);
     const remote = await agentsRepository.deleteAgent(agentId, token);
 
     devAgents.delete(Number(agentId));
 
     await logService.logSuccess(`Agent #${agentId} deleted by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { agent_id: agentId }
     });
 
@@ -199,15 +212,18 @@ class AgentsService {
   /**
    * Set agent availability status (available, busy, offline, paused).
    */
-  async setAvailability(agentId, availabilityStatus, reason = null, token) {
+  async setAvailability(agentId, availabilityStatus, reason = null, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const valid = ['available', 'busy', 'offline', 'paused', 'after_call_work'];
-    const normalized = String(availabilityStatus).toLowerCase().trim();
+    const normalized = String(availabilityStatus || '').toLowerCase().trim();
 
     if (!valid.includes(normalized)) {
       const err = new Error(`Invalid availability status '${availabilityStatus}'. Expected: ${valid.join(', ')}`);
       err.status = 400;
       throw err;
     }
+
+    await this.getAgent(agentId, token, bizId);
 
     const remote = await agentsRepository.setAvailability(agentId, {
       availability_status: normalized,

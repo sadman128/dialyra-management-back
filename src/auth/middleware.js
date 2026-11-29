@@ -26,11 +26,19 @@ function safeConstantEqual(a, b) {
  * or shared secret token (`X-Dialyra-Access-Token` / `Authorization: Bearer ...`).
  */
 function authenticateCallback(req, res, next) {
-  const configuredSecrets = [
-    process.env.DIALYRA_CALLBACK_SECRET,
-    process.env.DIALYRA_ACCESS_TOKEN,
-    process.env.DIALYRA_API_KEY
-  ].filter((s) => typeof s === 'string' && s.trim().length > 0);
+  const primarySecret = typeof process.env.DIALYRA_CALLBACK_SECRET === 'string' && process.env.DIALYRA_CALLBACK_SECRET.trim()
+    ? process.env.DIALYRA_CALLBACK_SECRET.trim()
+    : null;
+
+  // Enforce strict key separation whenever DIALYRA_CALLBACK_SECRET is configured;
+  // only fall back to outbound API keys in non-production setups lacking a dedicated secret.
+  const configuredSecrets = primarySecret
+    ? [primarySecret]
+    : (process.env.NODE_ENV === 'production'
+      ? []
+      : [process.env.DIALYRA_ACCESS_TOKEN, process.env.DIALYRA_API_KEY]
+        .filter((s) => typeof s === 'string' && s.trim().length > 0)
+        .map((s) => s.trim()));
 
   if (configuredSecrets.length === 0) {
     return res.status(503).json({
@@ -46,11 +54,11 @@ function authenticateCallback(req, res, next) {
   const rawPayload = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
 
   for (const secret of configuredSecrets) {
-    if (headerToken && safeConstantEqual(String(headerToken).trim(), secret.trim())) {
+    if (headerToken && safeConstantEqual(String(headerToken).trim(), secret)) {
       return next();
     }
     if (typeof sigHeader === 'string' && sigHeader.startsWith('sha256=')) {
-      const expected = `sha256=${crypto.createHmac('sha256', secret.trim()).update(rawPayload).digest('hex')}`;
+      const expected = `sha256=${crypto.createHmac('sha256', secret).update(rawPayload).digest('hex')}`;
       if (safeConstantEqual(sigHeader.trim(), expected)) {
         return next();
       }
@@ -86,28 +94,52 @@ async function authenticate(req, res, next) {
 
     // 1. Verify token with Auth Service
     const user = await authService.verifyToken(token);
+    if (!user || typeof user !== 'object') {
+      return res.status(401).json({
+        success: false,
+        error: 'UNAUTHORIZED',
+        message: 'Invalid authentication principal.'
+      });
+    }
     req.token = token;
     req.user = user;
+
+    const allowedIds = Array.isArray(user.allowed_business_ids)
+      ? user.allowed_business_ids.map((id) => parseInt(id, 10)).filter((id) => Number.isInteger(id) && id > 0)
+      : [];
 
     // 2. Resolve Multi-Business Context
     // Priority: X-Business-ID header -> req.query.business_id -> req.body.business_id -> first allowed business
     const rawBizId = req.headers['x-business-id'] || req.query.business_id || (req.body && req.body.business_id);
-    let targetBizId = parseInt(rawBizId, 10);
-    if (isNaN(targetBizId) || targetBizId <= 0) {
-      targetBizId = (user.allowed_business_ids && user.allowed_business_ids.length > 0)
-        ? user.allowed_business_ids[0]
-        : null;
-    }
-
-    // 3. Permission Check: Verify vendor has access to the requested business
-    if (targetBizId !== null && user.role !== 'superuser' && Array.isArray(user.allowed_business_ids)) {
-      if (!user.allowed_business_ids.includes(targetBizId)) {
-        return res.status(403).json({
+    let targetBizId = null;
+    if (rawBizId !== undefined && rawBizId !== null && String(rawBizId).trim() !== '') {
+      if (!/^\d+$/.test(String(rawBizId).trim())) {
+        return res.status(400).json({
           success: false,
-          error: 'ACCESS_DENIED',
-          message: `Forbidden: You do not have permission to access business #${targetBizId}.`
+          error: 'INVALID_BUSINESS_ID',
+          message: 'business_id must be a positive integer.'
         });
       }
+      const parsed = parseInt(String(rawBizId).trim(), 10);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'INVALID_BUSINESS_ID',
+          message: 'business_id must be a positive integer.'
+        });
+      }
+      targetBizId = parsed;
+    } else if (allowedIds.length > 0) {
+      targetBizId = allowedIds[0];
+    }
+
+    // 3. Fail-closed Permission Check: Non-superusers MUST hold explicit ownership of targetBizId
+    if (user.role !== 'superuser' && targetBizId !== null && !allowedIds.includes(targetBizId)) {
+      return res.status(403).json({
+        success: false,
+        error: 'ACCESS_DENIED',
+        message: `Forbidden: You do not have permission to access business #${targetBizId}.`
+      });
     }
 
     req.businessId = targetBizId;
@@ -121,4 +153,19 @@ async function authenticate(req, res, next) {
   }
 }
 
-module.exports = { authenticate, authenticateCallback };
+/**
+ * Enforces that a valid positive req.businessId context exists on tenant-scoped routes.
+ * Prevents silent fallback to business #1 when a user has zero allowed businesses or omits X-Business-ID.
+ */
+function requireBusinessContext(req, res, next) {
+  if (!Number.isInteger(req.businessId) || req.businessId <= 0) {
+    return res.status(403).json({
+      success: false,
+      error: 'BUSINESS_CONTEXT_REQUIRED',
+      message: 'A valid authorized business context (X-Business-ID) is required.'
+    });
+  }
+  next();
+}
+
+module.exports = { authenticate, authenticateCallback, requireBusinessContext };

@@ -266,11 +266,29 @@ class ProductService {
       flowId = Number(flowId);
     }
 
-    // Clean price (strip ৳, $, BDT, commas)
+    // Clean price (strip ৳, $, BDT, commas, spaces) and reject negative or malformed decimals
     let price = 0.00;
-    if (payload.price !== undefined && payload.price !== null) {
-      const cleaned = String(payload.price).replace(/[^0-9.]/g, '');
-      price = cleaned ? Number(Number(cleaned).toFixed(2)) : 0.00;
+    if (payload.price !== undefined && payload.price !== null && String(payload.price).trim() !== '') {
+      const rawStr = String(payload.price).trim();
+      if (rawStr.startsWith('-')) {
+        const err = new Error('Product price cannot be negative.');
+        err.status = 400;
+        throw err;
+      }
+      const cleaned = rawStr.replace(/[^0-9.]/g, '');
+      const parsed = Number(cleaned);
+      if (!cleaned || !Number.isFinite(parsed) || parsed < 0) {
+        const err = new Error('Product price must be a valid non-negative number.');
+        err.status = 400;
+        throw err;
+      }
+      price = Number(parsed.toFixed(2));
+    }
+
+    if (flowId !== undefined && flowId !== null && (!Number.isInteger(Number(flowId)) || Number(flowId) <= 0)) {
+      const err = new Error('Valid positive flow_id is required.');
+      err.status = 400;
+      throw err;
     }
 
     const extId = payload.external_id || payload.external_product_id || payload.productId || `PRD-${Date.now()}`;
@@ -305,8 +323,24 @@ class ProductService {
     const updateFields = {};
     if (payload.name !== undefined) updateFields.name = payload.name.trim();
     if (payload.price !== undefined) {
-      const cleaned = String(payload.price).replace(/[^0-9.]/g, '');
-      updateFields.price = cleaned ? Number(Number(cleaned).toFixed(2)) : 0.00;
+      if (payload.price === null || String(payload.price).trim() === '') {
+        updateFields.price = 0.00;
+      } else {
+        const rawStr = String(payload.price).trim();
+        if (rawStr.startsWith('-')) {
+          const err = new Error('Product price cannot be negative.');
+          err.status = 400;
+          throw err;
+        }
+        const cleaned = rawStr.replace(/[^0-9.]/g, '');
+        const parsed = Number(cleaned);
+        if (!cleaned || !Number.isFinite(parsed) || parsed < 0) {
+          const err = new Error('Product price must be a valid non-negative number.');
+          err.status = 400;
+          throw err;
+        }
+        updateFields.price = Number(parsed.toFixed(2));
+      }
     }
     const extId = payload.external_id || payload.external_product_id || payload.productId;
     if (extId !== undefined) {
@@ -344,7 +378,16 @@ class ProductService {
       throw new Error(`Product #${id} not found.`);
     }
 
-    await productRepository.deleteProduct(businessId, id);
+    try {
+      await productRepository.deleteProduct(businessId, id);
+    } catch (err) {
+      if (err.code === 'ER_ROW_IS_REFERENCED_2' || err.code === 'ER_ROW_IS_REFERENCED') {
+        const conflict = new Error(`Product #${id} ("${existing.name}") is referenced by existing orders and cannot be deleted.`);
+        conflict.status = 409;
+        throw conflict;
+      }
+      throw err;
+    }
     await logService.logSuccess(`Product #${id} ("${existing.name}") deleted.`, {
       business_id: businessId,
       context: { product_id: id }

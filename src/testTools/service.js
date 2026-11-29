@@ -14,7 +14,9 @@
 
 const testToolsRepository = require('./repository');
 const logService = require('../log/service');
-const db = require('../config/database');
+const flowService = require('../flows/service');
+const sipTrunkService = require('../sipTrunks/service');
+const { sanitizeId } = require('../utils/validation');
 
 class TestToolsService {
   /**
@@ -79,17 +81,46 @@ class TestToolsService {
    * @param {number} businessId - Active business scope
    * @returns {Promise<Object>}
    */
-  async originateTestCall(token, params = {}, actor = {}, businessId = 1) {
+  async originateTestCall(token, params = {}, actor = {}, businessId) {
+    const bizId = sanitizeId(businessId);
+    if (!bizId) {
+      const err = new Error('Valid business context is required.');
+      err.status = 403;
+      throw err;
+    }
     const normalizedPhone = this.normalizePhoneNumber(params.phone);
-    const fid = Number(params.flow_id) || 101;
-    const trunkId = params.sip_trunk_id ? Number(params.sip_trunk_id) : 1;
-    const customerName = params.customer_name || actor.full_name || 'Store Tester';
-    const orderId = params.order_id || `TEST-${Date.now().toString().slice(-4)}`;
-    const orderTotal = params.order_total || '1,500 BDT';
+
+    let fid = 101;
+    if (params.flow_id !== undefined && params.flow_id !== null && String(params.flow_id).trim() !== '') {
+      const parsedFlowId = sanitizeId(params.flow_id);
+      if (!parsedFlowId) {
+        const err = new Error('flow_id must be a positive integer.');
+        err.status = 400;
+        throw err;
+      }
+      await flowService.getFlow(parsedFlowId, bizId, token);
+      fid = parsedFlowId;
+    }
+
+    let trunkId = 1;
+    if (params.sip_trunk_id !== undefined && params.sip_trunk_id !== null && String(params.sip_trunk_id).trim() !== '') {
+      const parsedTrunkId = sanitizeId(params.sip_trunk_id);
+      if (!parsedTrunkId) {
+        const err = new Error('sip_trunk_id must be a positive integer.');
+        err.status = 400;
+        throw err;
+      }
+      await sipTrunkService.getTrunk(token, parsedTrunkId, bizId);
+      trunkId = parsedTrunkId;
+    }
+
+    const customerName = (typeof params.customer_name === 'string' && params.customer_name.trim()) ? params.customer_name.trim() : (actor.full_name || 'Store Tester');
+    const orderId = (typeof params.order_id === 'string' && params.order_id.trim()) ? params.order_id.trim() : `TEST-${Date.now().toString().slice(-4)}`;
+    const orderTotal = (typeof params.order_total === 'string' || typeof params.order_total === 'number') ? String(params.order_total) : '1,500 BDT';
 
     const callPayload = {
       phone: normalizedPhone,
-      business_id: businessId,
+      business_id: bizId,
       flow_id: fid,
       sip_trunk_id: trunkId,
       variables: {
@@ -105,7 +136,7 @@ class TestToolsService {
       const result = await testToolsRepository.originateCall(token, callPayload);
 
       await logService.logSuccess(`Test call dispatched to ${normalizedPhone} (Flow #${fid}) by ${actor.email || 'vendor'}.`, {
-        business_id: businessId,
+        business_id: bizId,
         context: { phone: normalizedPhone, flow_id: fid, order_id: orderId }
       });
 
@@ -125,10 +156,10 @@ class TestToolsService {
         ]
       };
     } catch (err) {
-      // Offline dev mode fallback: Provide realistic simulated telemetry
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      // Offline dev mode fallback only outside production
+      if (process.env.NODE_ENV !== 'production' && !err.status && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
         await logService.logCaution(`Main Engine offline for test call (${err.message}). Simulating local test origination.`, {
-          business_id: businessId,
+          business_id: bizId,
           context: { phone: normalizedPhone, flow_id: fid }
         });
 

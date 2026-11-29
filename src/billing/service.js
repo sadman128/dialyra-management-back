@@ -51,8 +51,12 @@ class BillingService {
         }
       };
     } catch (err) {
-      // Offline Development Fallback: Provide graceful mocked wallet when Main Engine is disconnected
-      if (err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
+      // Offline Development Fallback: Only outside production when Main Engine is disconnected
+      if (
+        process.env.NODE_ENV !== 'production'
+        && err.message
+        && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))
+      ) {
         return {
           success: true,
           balance: '2450.00',

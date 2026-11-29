@@ -10,11 +10,12 @@ const express = require('express');
 const router = express.Router();
 const authService = require('./service');
 const { authenticate } = require('./middleware');
+const { requirePlainObject } = require('../utils/validation');
 
 // POST /api/v1/auth/login - Authenticate vendor with Main Engine
-router.post('/login', async (req, res) => {
+router.post('/login', requirePlainObject, async (req, res) => {
   try {
-    const { email, password } = req.body || {};
+    const { email, password } = req.body;
     const result = await authService.login(email, password);
     return res.status(200).json(result);
   } catch (err) {
@@ -27,9 +28,9 @@ router.post('/login', async (req, res) => {
 });
 
 // POST /api/v1/auth/refresh - Refresh access token using refresh_token
-router.post('/refresh', async (req, res) => {
+router.post('/refresh', requirePlainObject, async (req, res) => {
   try {
-    const refreshToken = req.body?.refresh_token;
+    const refreshToken = req.body.refresh_token;
     const result = await authService.refreshToken(refreshToken);
     return res.status(200).json(result);
   } catch (err) {

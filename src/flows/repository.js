@@ -21,16 +21,20 @@ class FlowRepository {
    */
   async _requestMainEngine(path, options = {}) {
     const url = `${MAIN_ENGINE_URL}${path}`;
+    const bearerToken = options.token || MAIN_ENGINE_TOKEN;
     const headers = {
       'Content-Type': 'application/json',
-      ...(MAIN_ENGINE_TOKEN ? { 'Authorization': `Bearer ${MAIN_ENGINE_TOKEN}` } : {}),
+      ...(bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {}),
       ...(options.headers || {})
     };
 
     try {
+      const fetchOpts = { ...options, headers };
+      delete fetchOpts.token;
+      delete fetchOpts.timeoutMs;
       const res = await fetch(url, {
-        ...options,
-        headers
+        ...fetchOpts,
+        signal: AbortSignal.timeout(options.timeoutMs || 15000)
       });
 
       const data = await safeParseJsonResponse(res);
@@ -106,27 +110,28 @@ class FlowRepository {
    * Fetch all flows from Main Engine.
    * Proxies to GET /api/v2/flows?business_id=...
    */
-  async fetchFlowsFromMainEngine(businessId) {
+  async fetchFlowsFromMainEngine(businessId, token = null) {
     const query = businessId ? `?business_id=${businessId}` : '';
-    return this._requestMainEngine(`/api/v2/flows${query}`, { method: 'GET' });
+    return this._requestMainEngine(`/api/v2/flows${query}`, { method: 'GET', token });
   }
 
   /**
    * Fetch a single flow by ID from Main Engine.
    * Proxies to GET /api/v2/flows/:id
    */
-  async fetchFlowByIdFromMainEngine(flowId) {
-    return this._requestMainEngine(`/api/v2/flows/${flowId}`, { method: 'GET' });
+  async fetchFlowByIdFromMainEngine(flowId, token = null) {
+    return this._requestMainEngine(`/api/v2/flows/${flowId}`, { method: 'GET', token });
   }
 
   /**
    * Create a new flow in Main Engine.
    * Proxies to POST /api/v2/flows
    */
-  async createFlowInMainEngine(flowData) {
+  async createFlowInMainEngine(flowData, token = null) {
     return this._requestMainEngine('/api/v2/flows', {
       method: 'POST',
-      body: JSON.stringify(flowData)
+      body: JSON.stringify(flowData),
+      token
     });
   }
 
@@ -134,10 +139,11 @@ class FlowRepository {
    * Update a flow in Main Engine.
    * Proxies to PUT /api/v2/flows/:id
    */
-  async updateFlowInMainEngine(flowId, flowData) {
+  async updateFlowInMainEngine(flowId, flowData, token = null) {
     return this._requestMainEngine(`/api/v2/flows/${flowId}`, {
       method: 'PUT',
-      body: JSON.stringify(flowData)
+      body: JSON.stringify(flowData),
+      token
     });
   }
 
@@ -145,9 +151,10 @@ class FlowRepository {
    * Delete a flow from Main Engine.
    * Proxies to DELETE /api/v2/flows/:id
    */
-  async deleteFlowFromMainEngine(flowId) {
+  async deleteFlowFromMainEngine(flowId, token = null) {
     return this._requestMainEngine(`/api/v2/flows/${flowId}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      token
     });
   }
 
@@ -172,6 +179,10 @@ class FlowRepository {
         "UPDATE `orders` SET `resolved_flow_id` = ? WHERE `business_id` = ? AND `resolved_flow_id` = ? AND `call_status` IN ('no_auto_call', 'pending', 'dnc')",
         [defId, bizId, delId]
       );
+      await db.query(
+        "UPDATE `call_queue` SET `flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `flow_id` = ? AND `status` IN ('queued', 'retry')",
+        [defId, bizId, delId]
+      );
     }
   }
 
@@ -183,18 +194,19 @@ class FlowRepository {
    * Fetch all nodes for a flow.
    * Proxies to GET /api/v2/flows/:id/nodes
    */
-  async fetchFlowNodes(flowId) {
-    return this._requestMainEngine(`/api/v2/flows/${flowId}/nodes`, { method: 'GET' });
+  async fetchFlowNodes(flowId, token = null) {
+    return this._requestMainEngine(`/api/v2/flows/${flowId}/nodes`, { method: 'GET', token });
   }
 
   /**
    * Create a new flow node.
    * Proxies to POST /api/v2/flows/:id/nodes
    */
-  async createFlowNode(flowId, nodeData) {
+  async createFlowNode(flowId, nodeData, token = null) {
     return this._requestMainEngine(`/api/v2/flows/${flowId}/nodes`, {
       method: 'POST',
-      body: JSON.stringify(nodeData)
+      body: JSON.stringify(nodeData),
+      token
     });
   }
 
@@ -202,18 +214,19 @@ class FlowRepository {
    * Fetch a flow node by ID.
    * Proxies to GET /api/v2/flow-nodes/:id
    */
-  async fetchFlowNodeById(nodeId) {
-    return this._requestMainEngine(`/api/v2/flow-nodes/${nodeId}`, { method: 'GET' });
+  async fetchFlowNodeById(nodeId, token = null) {
+    return this._requestMainEngine(`/api/v2/flow-nodes/${nodeId}`, { method: 'GET', token });
   }
 
   /**
    * Update an existing flow node.
    * Proxies to PUT /api/v2/flow-nodes/:id
    */
-  async updateFlowNode(nodeId, nodeData) {
+  async updateFlowNode(nodeId, nodeData, token = null) {
     return this._requestMainEngine(`/api/v2/flow-nodes/${nodeId}`, {
       method: 'PUT',
-      body: JSON.stringify(nodeData)
+      body: JSON.stringify(nodeData),
+      token
     });
   }
 
@@ -221,9 +234,10 @@ class FlowRepository {
    * Delete a flow node.
    * Proxies to DELETE /api/v2/flow-nodes/:id
    */
-  async deleteFlowNode(nodeId) {
+  async deleteFlowNode(nodeId, token = null) {
     return this._requestMainEngine(`/api/v2/flow-nodes/${nodeId}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      token
     });
   }
 
@@ -231,18 +245,27 @@ class FlowRepository {
    * Fetch all edges for a flow.
    * Proxies to GET /api/v2/flows/:id/edges
    */
-  async fetchFlowEdges(flowId) {
-    return this._requestMainEngine(`/api/v2/flows/${flowId}/edges`, { method: 'GET' });
+  async fetchFlowEdges(flowId, token = null) {
+    return this._requestMainEngine(`/api/v2/flows/${flowId}/edges`, { method: 'GET', token });
+  }
+
+  /**
+   * Fetch a single edge by ID.
+   * Proxies to GET /api/v2/flow-edges/:id
+   */
+  async fetchFlowEdgeById(edgeId, token = null) {
+    return this._requestMainEngine(`/api/v2/flow-edges/${edgeId}`, { method: 'GET', token });
   }
 
   /**
    * Create a new flow edge.
    * Proxies to POST /api/v2/flows/:id/edges
    */
-  async createFlowEdge(flowId, edgeData) {
+  async createFlowEdge(flowId, edgeData, token = null) {
     return this._requestMainEngine(`/api/v2/flows/${flowId}/edges`, {
       method: 'POST',
-      body: JSON.stringify(edgeData)
+      body: JSON.stringify(edgeData),
+      token
     });
   }
 
@@ -250,10 +273,11 @@ class FlowRepository {
    * Update an existing flow edge.
    * Proxies to PUT /api/v2/flow-edges/:id
    */
-  async updateFlowEdge(edgeId, edgeData) {
+  async updateFlowEdge(edgeId, edgeData, token = null) {
     return this._requestMainEngine(`/api/v2/flow-edges/${edgeId}`, {
       method: 'PUT',
-      body: JSON.stringify(edgeData)
+      body: JSON.stringify(edgeData),
+      token
     });
   }
 
@@ -261,9 +285,10 @@ class FlowRepository {
    * Delete a flow edge.
    * Proxies to DELETE /api/v2/flow-edges/:id
    */
-  async deleteFlowEdge(edgeId) {
+  async deleteFlowEdge(edgeId, token = null) {
     return this._requestMainEngine(`/api/v2/flow-edges/${edgeId}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      token
     });
   }
 
@@ -271,9 +296,10 @@ class FlowRepository {
    * Validate flow graph prior to publishing.
    * Proxies to POST /api/v2/flows/:id/validate
    */
-  async validateFlowInMainEngine(flowId) {
+  async validateFlowInMainEngine(flowId, token = null) {
     return this._requestMainEngine(`/api/v2/flows/${flowId}/validate`, {
-      method: 'POST'
+      method: 'POST',
+      token
     });
   }
 
@@ -281,9 +307,11 @@ class FlowRepository {
    * Publish flow graph atomically.
    * Proxies to POST /api/v2/flows/:id/publish
    */
-  async publishFlowInMainEngine(flowId) {
+  async publishFlowInMainEngine(flowId, token = null, payload = null) {
     return this._requestMainEngine(`/api/v2/flows/${flowId}/publish`, {
-      method: 'POST'
+      method: 'POST',
+      ...(payload ? { body: JSON.stringify(payload) } : {}),
+      token
     });
   }
 }

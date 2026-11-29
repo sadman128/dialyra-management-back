@@ -8,17 +8,10 @@
 const express = require('express');
 const router = express.Router();
 const multer = require('multer');
-const { Readable } = require('stream');
+const { Readable, pipeline } = require('stream');
 const audioService = require('./service');
-const { authenticate } = require('../auth/middleware');
-
-const sanitizeId = (val) => {
-  if (val === undefined || val === null) return null;
-  const str = String(val).trim();
-  if (!/^\d+$/.test(str)) return null;
-  const n = parseInt(str, 10);
-  return (n > 0 && Number.isSafeInteger(n)) ? n : null;
-};
+const { authenticate, requireBusinessContext } = require('../auth/middleware');
+const { sanitizeId } = require('../utils/validation');
 
 // In-memory Multer storage for audio files (max 20MB per Main Engine specification)
 const upload = multer({
@@ -26,8 +19,8 @@ const upload = multer({
   limits: { fileSize: 20 * 1024 * 1024 }
 });
 
-// Apply JWT authentication to ALL audio endpoints including /:id/stream
-router.use(authenticate);
+// Apply JWT authentication and active business context to ALL audio endpoints including /:id/stream
+router.use(authenticate, requireBusinessContext);
 
 // GET /api/v1/audio/:id/stream - Authenticated streaming endpoint
 router.get('/:id/stream', async (req, res) => {
@@ -37,15 +30,34 @@ router.get('/:id/stream', async (req, res) => {
       return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Audio ID must be a positive integer.' });
     }
     const token = req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const streamRes = await audioService.getAudioStream(id, token);
+    const streamRes = await audioService.getAudioStream(id, token, req.businessId, req.headers.range);
 
-    if (streamRes && streamRes.ok) {
+    if (streamRes && streamRes.ok && streamRes.body) {
       const contentType = streamRes.headers.get('content-type') || 'audio/wav';
+      const contentLength = streamRes.headers.get('content-length');
+      const contentRange = streamRes.headers.get('content-range');
       res.setHeader('Content-Type', contentType);
       res.setHeader('Accept-Ranges', 'bytes');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      res.status(streamRes.status === 206 ? 206 : 200);
 
       const nodeStream = Readable.fromWeb(streamRes.body);
-      return nodeStream.pipe(res);
+      return pipeline(nodeStream, res, (pipeErr) => {
+        if (pipeErr && !res.headersSent) {
+          res.status(502).json({ success: false, error: 'AUDIO_STREAM_FAILED', message: 'Audio stream interrupted.' });
+        } else if (pipeErr) {
+          res.destroy();
+        }
+      });
+    }
+
+    if (streamRes && streamRes.status && streamRes.status !== 404) {
+      return res.status(streamRes.status).json({
+        success: false,
+        error: 'AUDIO_UPSTREAM_ERROR',
+        message: `Main Engine returned HTTP ${streamRes.status} for audio stream #${id}.`
+      });
     }
 
     if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_OFFLINE_AUDIO_FALLBACK === 'true') {

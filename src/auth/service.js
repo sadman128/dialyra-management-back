@@ -95,7 +95,8 @@ class AuthService {
       const res = await fetch(url, {
         method: options.method || 'GET',
         headers,
-        body: options.body ? JSON.stringify(options.body) : undefined
+        body: options.body ? JSON.stringify(options.body) : undefined,
+        signal: AbortSignal.timeout(options.timeoutMs || 15000)
       });
 
       const data = await safeParseJsonResponse(res);
@@ -124,12 +125,12 @@ class AuthService {
    * @returns {Promise<Object>}
    */
   async login(email, password) {
-    if (!email || !email.trim()) {
+    if (typeof email !== 'string' || !email.trim()) {
       const err = new Error('Email is required.');
       err.status = 400;
       throw err;
     }
-    if (!password) {
+    if (typeof password !== 'string' || !password) {
       const err = new Error('Password is required.');
       err.status = 400;
       throw err;
@@ -211,7 +212,7 @@ class AuthService {
    * @returns {Promise<Object>}
    */
   async refreshToken(refreshToken) {
-    if (!refreshToken || !refreshToken.trim()) {
+    if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
       const err = new Error('refresh_token is required.');
       err.status = 400;
       throw err;
@@ -258,11 +259,11 @@ class AuthService {
    */
   async fetchVendorBusinesses(userId, token, fallbackBusiness) {
     try {
-      const res = await this._requestMainEngine(`/api/v3/businesses?user_id=${userId}`, {
+      const res = await this._requestMainEngine(`/api/v3/businesses?user_id=${encodeURIComponent(userId)}`, {
         token
       });
 
-      if (res && Array.isArray(res.items) && res.items.length > 0) {
+      if (res && Array.isArray(res.items)) {
         return res.items.map(b => ({
           id: b.id,
           name: b.name,
@@ -272,42 +273,28 @@ class AuthService {
           role: b.owner_user_id === userId ? 'owner' : 'member'
         }));
       }
-    } catch (_) {}
-
-    // Fallback: check local business_settings
-    try {
-      const [localRows] = await db.query('SELECT business_id, domain FROM business_settings ORDER BY business_id ASC');
-      if (localRows.length > 0) {
-        return localRows.map(b => ({
-          id: b.business_id,
-          name: b.domain ? b.domain.replace(/\.[a-z]+$/, '').toUpperCase() : `Store #${b.business_id}`,
-          slug: `store-${b.business_id}`,
-          domain: b.domain,
-          status: 'active',
-          role: 'owner'
-        }));
+    } catch (err) {
+      // Only permit login-payload fallback when explicitly authorized by Main Engine's login response or dev offline mode
+      if (!fallbackBusiness && !this._allowDevMockAuth()) {
+        if (err.status) throw err;
+        const serviceErr = new Error('Unable to load authorized businesses from Main Engine.');
+        serviceErr.status = 503;
+        throw serviceErr;
       }
-    } catch (_) {}
+    }
 
-    if (fallbackBusiness) {
+    if (fallbackBusiness && fallbackBusiness.id) {
       return [{
-        id: fallbackBusiness.id || 1,
+        id: fallbackBusiness.id,
         name: fallbackBusiness.name || 'Default Store',
-        slug: fallbackBusiness.slug || 'default-store',
-        domain: `${fallbackBusiness.slug || 'default'}.com`,
-        status: 'active',
+        slug: fallbackBusiness.slug || `store-${fallbackBusiness.id}`,
+        domain: fallbackBusiness.domain || `${fallbackBusiness.slug || 'default'}.com`,
+        status: fallbackBusiness.status || 'active',
         role: 'owner'
       }];
     }
 
-    return [{
-      id: 1,
-      name: 'Apex Mart BD',
-      slug: 'apexmartbd',
-      domain: 'apexmartbd.com',
-      status: 'active',
-      role: 'owner'
-    }];
+    return [];
   }
 
   /**
@@ -320,7 +307,7 @@ class AuthService {
       try {
         const [existing] = await db.query('SELECT business_id FROM business_settings WHERE business_id = ? LIMIT 1', [b.id]);
         if (existing.length === 0) {
-          const secretCode = `slug_${Math.random().toString(36).substring(2, 10)}`;
+          const secretCode = `slug_${crypto.randomBytes(8).toString('hex')}`;
           await db.query(`
             INSERT INTO business_settings (
               business_id, business_code, domain, default_country_code, default_flow_id, call_enabled

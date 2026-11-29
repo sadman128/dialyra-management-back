@@ -31,7 +31,11 @@ class BusinessesService {
 
   async getBusiness(token, id, user) {
     const business = await businessesRepository.getBusiness(token, id);
-    if (user.role !== 'superuser' && Number(business.owner_user_id) !== Number(user.id)) {
+    const allowedIds = Array.isArray(user.allowed_business_ids) ? user.allowed_business_ids.map(Number) : [];
+    const isAllowed = user.role === 'superuser'
+      || Number(business.owner_user_id) === Number(user.id)
+      || allowedIds.includes(Number(id));
+    if (!isAllowed) {
       const err = new Error(`Forbidden: You do not have access to business #${id}.`);
       err.status = 403;
       throw err;
@@ -40,17 +44,22 @@ class BusinessesService {
   }
 
   async createBusiness(token, payload, user) {
-    if (!payload || !payload.name || !String(payload.name).trim()) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload) || typeof payload.name !== 'string' || !payload.name.trim()) {
       const err = new Error('Business name is required.');
       err.status = 400;
       throw err;
     }
+    const { pickAllowed } = require('../utils/validation');
+    const cleanPayload = pickAllowed(payload, [
+      'name', 'domain', 'email', 'phone', 'timezone',
+      'allow_global_sip_fallback', 'sip_login_prefix', 'status'
+    ]);
 
     const created = await businessesRepository.createBusiness(token, {
-      ...payload,
+      ...cleanPayload,
       name: String(payload.name).trim(),
       owner_user_id: user.id,
-      email: payload.email || user.email
+      email: (typeof cleanPayload.email === 'string' && cleanPayload.email.trim()) ? cleanPayload.email.trim() : user.email
     });
 
     // Ensure local business_settings row exists in dialyra_management
@@ -59,9 +68,21 @@ class BusinessesService {
         id: created.id,
         name: created.name,
         slug: created.slug,
-        domain: payload.domain || created.domain || `${created.slug}.com`
+        domain: cleanPayload.domain || created.domain || `${created.slug}.com`
       }
     ]);
+
+    // Sync timezone/phone/platform if provided at creation
+    if (cleanPayload.timezone || cleanPayload.phone) {
+      const fields = [];
+      const vals = [];
+      if (cleanPayload.timezone) { fields.push('timezone = ?'); vals.push(cleanPayload.timezone); }
+      if (cleanPayload.phone) { fields.push('phone = ?'); vals.push(cleanPayload.phone); }
+      if (fields.length > 0) {
+        vals.push(created.id);
+        await db.query(`UPDATE \`business_settings\` SET ${fields.join(', ')} WHERE \`business_id\` = ?`, vals).catch(() => {});
+      }
+    }
 
     await logService.logSuccess(`Business created via management API: "${created.name}" (#${created.id}).`, {
       business_id: created.id,
@@ -73,16 +94,33 @@ class BusinessesService {
 
   async updateBusiness(token, id, payload, user) {
     await this.getBusiness(token, id, user);
-    const updated = await businessesRepository.updateBusiness(token, id, payload);
+    const { pickAllowed } = require('../utils/validation');
+    const cleanPayload = pickAllowed(payload, [
+      'name',
+      'domain',
+      'email',
+      'phone',
+      'timezone',
+      'allow_global_sip_fallback',
+      'sip_login_prefix',
+      'status'
+    ]);
+    const updated = await businessesRepository.updateBusiness(token, id, cleanPayload);
 
-    if (payload.domain || payload.timezone) {
+    if (cleanPayload.domain !== undefined || cleanPayload.timezone !== undefined) {
       const fields = [];
       const vals = [];
-      if (payload.domain) { fields.push('domain = ?'); vals.push(payload.domain); }
-      if (payload.timezone) { fields.push('timezone = ?'); vals.push(payload.timezone); }
+      if (cleanPayload.domain !== undefined) {
+        fields.push('domain = ?');
+        vals.push(cleanPayload.domain ? String(cleanPayload.domain).trim() : null);
+      }
+      if (cleanPayload.timezone !== undefined) {
+        fields.push('timezone = ?');
+        vals.push(cleanPayload.timezone ? String(cleanPayload.timezone).trim() : 'Asia/Dhaka');
+      }
       if (fields.length > 0) {
         vals.push(id);
-        await db.query(`UPDATE business_settings SET ${fields.join(', ')} WHERE business_id = ?`, vals);
+        await db.query(`UPDATE \`business_settings\` SET ${fields.join(', ')} WHERE \`business_id\` = ?`, vals);
       }
     }
 
@@ -90,11 +128,32 @@ class BusinessesService {
   }
 
   async deleteBusiness(token, id, user) {
-    const target = await this.getBusiness(token, id, user);
-    const result = await businessesRepository.deleteBusiness(token, id);
-    await db.query('DELETE FROM `business_settings` WHERE `business_id` = ?', [Number(id)]);
-    await logService.logSuccess(`Business deleted: "${target.name}" (#${id}) by ${user.email || 'user'}.`, {
-      context: { user_id: user.id, deleted_business_id: Number(id) }
+    const bizId = Number(id);
+    const target = await this.getBusiness(token, bizId, user);
+    const result = await businessesRepository.deleteBusiness(token, bizId);
+
+    // Transactional cleanup of all tenant tables lacking cascading FK to business_settings
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query('DELETE FROM `call_queue` WHERE `business_id` = ?', [bizId]);
+      await conn.query('DELETE FROM `call_history` WHERE `business_id` = ?', [bizId]);
+      await conn.query('DELETE `oi` FROM `order_items` oi INNER JOIN `orders` o ON oi.order_id = o.id WHERE o.`business_id` = ?', [bizId]);
+      await conn.query('DELETE FROM `orders` WHERE `business_id` = ?', [bizId]);
+      await conn.query('DELETE FROM `product_flow_list` WHERE `business_id` = ?', [bizId]);
+      await conn.query('DELETE FROM `products` WHERE `business_id` = ?', [bizId]);
+      await conn.query('DELETE FROM `log` WHERE `business_id` = ?', [bizId]);
+      await conn.query('DELETE FROM `business_settings` WHERE `business_id` = ?', [bizId]);
+      await conn.commit();
+    } catch (txErr) {
+      await conn.rollback().catch(() => {});
+      throw txErr;
+    } finally {
+      conn.release();
+    }
+
+    await logService.logSuccess(`Business deleted: "${target.name}" (#${bizId}) by ${user.email || 'user'}.`, {
+      context: { user_id: user.id, deleted_business_id: bizId }
     });
     return result;
   }

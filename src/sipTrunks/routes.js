@@ -9,7 +9,7 @@
 const express = require('express');
 const router = express.Router();
 const sipTrunkService = require('./service');
-const { authenticate } = require('../auth/middleware');
+const { authenticate, requireBusinessContext } = require('../auth/middleware');
 const { validateIntParam, requirePlainObject } = require('../utils/validation');
 
 // Helper for extracting clean Bearer token
@@ -18,12 +18,11 @@ const extractToken = (req) => req.token || req.headers['authorization']?.replace
 /**
  * GET /api/v1/sip-trunks/health/status
  * High-frequency endpoint for the global top navigation bar status pill.
- * Returns only global boolean online state unless authenticated, preventing cross-tenant info leaks.
+ * Uses an isolated global health check (no user token, no business context).
  */
-router.get('/health/status', async (req, res) => {
+router.get('/health/status', async (_req, res) => {
   try {
-    const token = extractToken(req);
-    const health = await sipTrunkService.getHealthStatus(token, 1);
+    const health = await sipTrunkService.getPublicHealthStatus();
     return res.status(200).json({
       is_online: Boolean(health.is_online),
       status: health.status,
@@ -39,8 +38,8 @@ router.get('/health/status', async (req, res) => {
   }
 });
 
-// Protect all management endpoints with Bearer authentication
-router.use(authenticate);
+// Protect all management endpoints with Bearer authentication and business context
+router.use(authenticate, requireBusinessContext);
 router.param('id', validateIntParam('id', 'SIP Trunk ID'));
 
 // GET /api/v1/sip-trunks - List all trunks for active business
@@ -59,7 +58,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/v1/sip-trunks - Create a new trunk
-router.post('/', async (req, res) => {
+router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
     const created = await sipTrunkService.createTrunk(token, req.body, req.user, req.businessId);
@@ -89,7 +88,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // PUT /api/v1/sip-trunks/:id - Update trunk
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
     const updated = await sipTrunkService.updateTrunk(token, req.params.id, req.body, req.user, req.businessId);
@@ -122,7 +121,7 @@ router.delete('/:id', async (req, res) => {
 router.post('/:id/test', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.testTrunk(token, req.params.id);
+    const result = await sipTrunkService.testTrunk(token, req.params.id, req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -137,7 +136,7 @@ router.post('/:id/test', async (req, res) => {
 router.post('/:id/reload', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.reloadTrunk(token, req.params.id, req.body);
+    const result = await sipTrunkService.reloadTrunk(token, req.params.id, req.businessId, req.user);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -152,7 +151,7 @@ router.post('/:id/reload', async (req, res) => {
 router.get('/:id/status', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.getTrunkStatus(token, req.params.id);
+    const result = await sipTrunkService.getTrunkStatus(token, req.params.id, req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({

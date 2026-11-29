@@ -10,10 +10,11 @@
 const express = require('express');
 const router = express.Router();
 const testToolsService = require('./service');
-const { authenticate } = require('../auth/middleware');
+const { authenticate, requireBusinessContext } = require('../auth/middleware');
+const { requirePlainObject } = require('../utils/validation');
 
-// Protect all test tools endpoints with Bearer authentication
-router.use(authenticate);
+// Protect all test tools endpoints with Bearer authentication and active business context
+router.use(authenticate, requireBusinessContext);
 
 // Helper for extracting clean Bearer token
 const extractToken = (req) => req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
@@ -22,7 +23,7 @@ const extractToken = (req) => req.token || req.headers['authorization']?.replace
  * POST /api/v1/test-tools/originate
  * Dispatches a real test phone call to the destination handset.
  */
-router.post('/originate', async (req, res) => {
+router.post('/originate', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
     const result = await testToolsService.originateTestCall(

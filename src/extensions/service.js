@@ -6,8 +6,17 @@
  * Delegates external network operations to ExtensionsRepository.
  */
 
+const crypto = require('crypto');
 const extensionsRepository = require('./repository');
 const logService = require('../log/service');
+const agentsService = require('../agents/service');
+const { sanitizeId, pickAllowed } = require('../utils/validation');
+
+function sanitizeExtensionRecord(ext) {
+  if (!ext || typeof ext !== 'object') return ext;
+  const { password, sip_password, ...safe } = ext;
+  return safe;
+}
 
 const devExtensions = new Map([
   [1, {
@@ -46,61 +55,82 @@ const devExtensions = new Map([
 ]);
 
 class ExtensionsService {
+  _requireBusinessId(businessId) {
+    const id = sanitizeId(businessId);
+    if (!id) {
+      const err = new Error('Valid business context is required.');
+      err.status = 403;
+      throw err;
+    }
+    return id;
+  }
+
   /**
    * List all SIP extensions for the active business.
    */
   async listExtensions(businessId, token) {
-    const remote = await extensionsRepository.fetchExtensions(businessId, token);
+    const bizId = this._requireBusinessId(businessId);
+    const remote = await extensionsRepository.fetchExtensions(bizId, token);
     if (remote && Array.isArray(remote.items)) {
-      return remote;
+      return {
+        ...remote,
+        items: remote.items.map(sanitizeExtensionRecord)
+      };
     }
 
     // Dev fallback when Main Engine is disconnected
     return {
-      items: Array.from(devExtensions.values()).filter(e => Number(e.business_id) === Number(businessId))
+      items: Array.from(devExtensions.values())
+        .filter(e => Number(e.business_id) === bizId)
+        .map(sanitizeExtensionRecord)
     };
   }
 
   /**
    * Get single extension by ID.
    */
-  async getExtension(id, token, businessId = null) {
+  async getExtension(id, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const remote = await extensionsRepository.fetchExtensionById(id, token);
     if (remote) {
-      if (businessId && remote.business_id !== undefined && Number(remote.business_id) !== Number(businessId)) {
+      if (remote.business_id !== undefined && Number(remote.business_id) !== bizId) {
         const err = new Error(`Extension #${id} not found.`);
         err.status = 404;
         throw err;
       }
-      return remote;
+      return sanitizeExtensionRecord(remote);
     }
 
     const found = devExtensions.get(Number(id)) || Array.from(devExtensions.values()).find(e => String(e.id) === String(id) || String(e.extension) === String(id));
-    if (!found || (businessId && Number(found.business_id) !== Number(businessId))) {
+    if (!found || Number(found.business_id) !== bizId) {
       const err = new Error(`Extension #${id} not found.`);
       err.status = 404;
       throw err;
     }
-    return found;
+    return sanitizeExtensionRecord(found);
   }
 
   /**
    * Provision a new SIP extension in Main Engine.
    */
   async createExtension(businessId, payload = {}, token, actor = {}) {
+    const bizId = this._requireBusinessId(businessId);
     const extNumber = payload.extension || payload.number;
-    if (!extNumber || !String(extNumber).trim()) {
+    if (typeof extNumber !== 'string' || !extNumber.trim()) {
       const err = new Error('Extension number is required.');
       err.status = 400;
       throw err;
     }
+    const cleanExt = extNumber.trim();
+    const generatedSecret = `sip_${crypto.randomBytes(12).toString('hex')}`;
 
     const body = {
-      business_id: businessId,
-      user_id: payload.user_id || actor.id || 1,
-      extension: String(extNumber).trim(),
-      password: payload.password || `sip_sec_${Math.random().toString(36).substring(2, 10)}`,
-      display_name: payload.display_name || payload.targetName || `Extension ${extNumber}`,
+      business_id: bizId,
+      user_id: actor.id,
+      extension: cleanExt,
+      password: (typeof payload.password === 'string' && payload.password.trim()) ? payload.password : generatedSecret,
+      display_name: (typeof payload.display_name === 'string' && payload.display_name.trim()) ? payload.display_name.trim() : `Extension ${cleanExt}`,
+      type: payload.type === 'Department' ? 'Department' : 'Agent',
       transport: payload.transport || 'transport-udp',
       context: payload.context || 'dialyra-ivr',
       allow: payload.allow || 'ulaw,alaw',
@@ -112,77 +142,67 @@ class ExtensionsService {
 
     const remote = await extensionsRepository.createExtension(body, token);
 
+    const { password: _omitted, ...safeBody } = body;
     const result = remote || {
       id: Date.now(),
-      ...body,
+      ...safeBody,
       status: 'active',
       created_at: new Date().toISOString()
     };
 
-    devExtensions.set(result.id, result);
+    devExtensions.set(result.id, sanitizeExtensionRecord(result));
 
-    await logService.logSuccess(`SIP Extension #${result.extension} provisioned for business #${businessId} by ${actor.email || 'vendor'}.`, {
-      business_id: businessId,
+    await logService.logSuccess(`SIP Extension #${result.extension} provisioned for business #${bizId} by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { extension_id: result.id, extension: result.extension }
     });
 
-    return result;
+    return sanitizeExtensionRecord(result);
   }
 
   /**
    * Update SIP extension in Main Engine.
    */
-  async updateExtension(id, payload = {}, token, actor = {}, businessId = null) {
-    const { pickAllowed } = require('../utils/validation');
-    const cleanPayload = pickAllowed(payload, ['extension', 'password', 'display_name', 'transport', 'context', 'allow', 'dtmf_mode', 'status']);
-    const existing = devExtensions.get(Number(id));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Extension #${id} not found.`);
-      err.status = 404;
-      throw err;
-    }
+  async updateExtension(id, payload = {}, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    const cleanPayload = pickAllowed(payload, ['extension', 'password', 'display_name', 'type', 'transport', 'context', 'allow', 'dtmf_mode', 'status']);
+    const existing = await this.getExtension(id, token, bizId);
     const remote = await extensionsRepository.updateExtension(id, cleanPayload, token);
 
-    if (!remote && (!existing || (businessId && Number(existing.business_id) !== Number(businessId)))) {
-      const err = new Error(`Extension #${id} not found.`);
-      err.status = 404;
-      throw err;
-    }
-
+    const { password: _omit, ...safeUpdates } = cleanPayload;
     const result = remote || {
       ...existing,
-      ...cleanPayload,
+      ...safeUpdates,
       id: existing.id,
       business_id: existing.business_id,
       updated_at: new Date().toISOString()
     };
 
-    if (existing && (!businessId || Number(existing.business_id) === Number(businessId))) {
-      Object.assign(existing, cleanPayload, { updated_at: new Date().toISOString() });
+    const devExisting = devExtensions.get(Number(id));
+    if (devExisting && Number(devExisting.business_id) === bizId) {
+      Object.assign(devExisting, safeUpdates, { updated_at: new Date().toISOString() });
     }
 
     await logService.logSuccess(`SIP Extension #${id} updated by ${actor.email || 'vendor'}.`, {
-      context: { extension_id: id, updates: cleanPayload }
+      business_id: bizId,
+      context: { extension_id: id, updates: Object.keys(cleanPayload) }
     });
 
-    return result;
+    return sanitizeExtensionRecord(result);
   }
 
   /**
    * Delete SIP extension from Asterisk / Main Engine.
    */
-  async deleteExtension(id, token, actor = {}, businessId = null) {
-    const existing = devExtensions.get(Number(id));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Extension #${id} not found.`);
-      err.status = 404;
-      throw err;
-    }
+  async deleteExtension(id, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    await this.getExtension(id, token, bizId);
     const remote = await extensionsRepository.deleteExtension(id, token);
 
     devExtensions.delete(Number(id));
 
     await logService.logSuccess(`SIP Extension #${id} deleted by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { extension_id: id }
     });
 
@@ -192,24 +212,28 @@ class ExtensionsService {
   /**
    * Bind SIP extension to an Agent.
    */
-  async bindExtensionToAgent(id, agentId, token) {
-    if (!agentId) {
-      const err = new Error('agent_id is required to bind extension.');
+  async bindExtensionToAgent(id, agentId, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    const aid = sanitizeId(agentId);
+    if (!aid) {
+      const err = new Error('agent_id must be a positive integer.');
       err.status = 400;
       throw err;
     }
 
-    const remote = await extensionsRepository.bindExtensionToAgent(id, agentId, token);
+    await this.getExtension(id, token, bizId);
+    await agentsService.getAgent(aid, token, bizId);
+    const remote = await extensionsRepository.bindExtensionToAgent(id, aid, token);
 
     const existing = devExtensions.get(Number(id));
     if (existing) {
-      existing.agent_id = Number(agentId);
+      existing.agent_id = aid;
       existing.is_bound = true;
     }
 
     return remote || {
       extension_id: Number(id),
-      agent_id: Number(agentId),
+      agent_id: aid,
       is_bound: true
     };
   }

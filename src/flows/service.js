@@ -19,6 +19,17 @@ let nextDevNodeId = 1000;
 let nextDevEdgeId = 2000;
 
 class FlowService {
+  _allowOfflineFallback() {
+    return process.env.NODE_ENV !== 'production';
+  }
+
+  _clearFlowCache(flowId) {
+    const prefix = `${Number(flowId)}:`;
+    for (const key of flowCache.keys()) {
+      if (String(key).startsWith(prefix)) flowCache.delete(key);
+    }
+  }
+
   /**
    * Determine which IVR Flow should be assigned to an incoming order.
    * 
@@ -66,7 +77,7 @@ class FlowService {
    * 
    * @param {number} [businessId]
    */
-  async listFlows(businessId) {
+  async listFlows(businessId, token = null) {
     let defaultFlowId = 101;
     try {
       const settingsRepo = require('../businessSettings/repository');
@@ -75,7 +86,7 @@ class FlowService {
     } catch (_) {}
 
     try {
-      const result = await flowRepository.fetchFlowsFromMainEngine(businessId);
+      const result = await flowRepository.fetchFlowsFromMainEngine(businessId, token);
       const items = result.items || result || [];
       return items.map((f) => ({
         ...f,
@@ -83,15 +94,15 @@ class FlowService {
         isDefault: Number(f.id) === defaultFlowId
       }));
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       await logService.logCaution(`Main Engine flow fetch offline (${err.message}). Serving fallback catalog.`, {
         business_id: businessId
       });
 
-      // Graceful fallback flows so middleware never halts if Main Engine is booting
       return [
         {
           id: 101,
-          business_id: businessId || 1,
+          business_id: businessId ?? null,
           name: 'Standard Order Confirmation Flow',
           version: '1.4',
           status: 'active',
@@ -101,7 +112,7 @@ class FlowService {
         },
         {
           id: 102,
-          business_id: businessId || 1,
+          business_id: businessId ?? null,
           name: 'VIP Verification Flow',
           version: '1.2',
           status: 'active',
@@ -119,32 +130,45 @@ class FlowService {
    * @param {number|string} flowId
    * @returns {Promise<Object>}
    */
-  async getFlow(flowId) {
+  async getFlow(flowId, businessId = null, token = null) {
     const fid = Number(flowId);
-    const cached = flowCache.get(fid);
+    const cacheKey = `${fid}:${businessId ?? 'global'}`;
+    const cached = flowCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
+      if (businessId && cached.data?.business_id != null && Number(cached.data.business_id) !== Number(businessId)) {
+        const err = new Error(`Flow #${fid} not found.`);
+        err.status = 404;
+        throw err;
+      }
       return cached.data;
     }
 
     try {
-      const flow = await flowRepository.fetchFlowByIdFromMainEngine(fid);
+      const flow = await flowRepository.fetchFlowByIdFromMainEngine(fid, token);
       if (flow) {
-        flowCache.set(fid, { data: flow, expiresAt: Date.now() + FLOW_CACHE_TTL_MS });
+        if (businessId && flow.business_id != null && Number(flow.business_id) !== Number(businessId)) {
+          const err = new Error(`Flow #${fid} not found.`);
+          err.status = 404;
+          throw err;
+        }
+        flowCache.set(cacheKey, { data: flow, expiresAt: Date.now() + FLOW_CACHE_TTL_MS });
         return flow;
       }
-    } catch (_) {
-      // Fallback for offline / decoupled mode
+    } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
+      // Non-production offline fallback only for connection failures
     }
 
-    // Resilient fallback defaults
+    // Resilient non-production offline fallback defaults
     const fallback = {
       id: fid,
+      business_id: businessId ?? null,
       name: `Flow #${fid}`,
       confirmKey: fid === 12 ? '9' : '1',
       cancelKey: fid === 12 ? '0' : '2',
       status: 'active'
     };
-    flowCache.set(fid, { data: fallback, expiresAt: Date.now() + 60000 });
+    flowCache.set(cacheKey, { data: fallback, expiresAt: Date.now() + 60000 });
     return fallback;
   }
 
@@ -153,11 +177,12 @@ class FlowService {
    * 
    * @param {Object} flowData
    */
-  async createFlow(flowData) {
-    const result = await flowRepository.createFlowInMainEngine(flowData);
-    await logService.logSuccess(`New flow created in Main Engine: "${flowData.name}" (Flow #${result.flow_id || 'N/A'})`, {
+  async createFlow(flowData, token = null) {
+    const result = await flowRepository.createFlowInMainEngine(flowData, token);
+    const createdId = result?.flow_id || result?.id;
+    await logService.logSuccess(`New flow created in Main Engine: "${flowData.name}" (Flow #${createdId || 'N/A'})`, {
       business_id: flowData.business_id,
-      context: { flow_id: result.flow_id, name: flowData.name }
+      context: { flow_id: createdId, name: flowData.name }
     });
     return result;
   }
@@ -168,11 +193,14 @@ class FlowService {
    * @param {number|string} flowId
    * @param {Object} flowData
    */
-  async updateFlow(flowId, flowData) {
-    flowCache.delete(Number(flowId));
-    const result = await flowRepository.updateFlowInMainEngine(flowId, flowData);
+  async updateFlow(flowId, flowData, businessId = null, token = null) {
+    if (businessId) {
+      await this.getFlow(flowId, businessId, token);
+    }
+    this._clearFlowCache(flowId);
+    const result = await flowRepository.updateFlowInMainEngine(flowId, flowData, token);
     await logService.logSuccess(`Flow #${flowId} updated in Main Engine.`, {
-      business_id: flowData.business_id,
+      business_id: businessId || flowData.business_id,
       context: { flow_id: flowId }
     });
     return result;
@@ -184,9 +212,10 @@ class FlowService {
    * @param {number|string} flowId
    * @param {number} [businessId]
    */
-  async deleteFlow(flowId, businessId) {
+  async deleteFlow(flowId, businessId, token = null) {
     let defaultFlowId = null;
     if (businessId) {
+      await this.getFlow(flowId, businessId, token);
       try {
         const settingsRepo = require('../businessSettings/repository');
         const settings = await settingsRepo.getSettings(businessId);
@@ -199,14 +228,21 @@ class FlowService {
           }
         }
       } catch (guardErr) {
-        if (guardErr.status === 400) throw guardErr;
+        if (guardErr.status) throw guardErr;
+        await logService.logCaution(`Could not fetch business settings for flow delete guard: ${guardErr.message}`, { business_id: businessId });
       }
     }
 
-    flowCache.delete(Number(flowId));
-    const result = await flowRepository.deleteFlowFromMainEngine(flowId);
+    this._clearFlowCache(flowId);
+    const result = await flowRepository.deleteFlowFromMainEngine(flowId, token);
     if (businessId) {
-      await flowRepository.reassignDeletedFlowReferences(businessId, flowId, defaultFlowId).catch(() => {});
+      if (defaultFlowId !== null) {
+        await flowRepository.reassignDeletedFlowReferences(businessId, flowId, defaultFlowId).catch((err) => {
+          logService.logCaution(`Failed to reassign product references after deleting flow #${flowId}: ${err.message}`, { business_id: businessId, context: { flow_id: flowId } });
+        });
+      } else {
+        await logService.logCaution(`No default flow found for business #${businessId} — skipping product reference reassignment after deleting flow #${flowId}. Products may reference a deleted flow.`, { business_id: businessId, context: { flow_id: flowId } });
+      }
     }
     await logService.logSuccess(`Flow #${flowId} deleted from Main Engine.`, {
       business_id: businessId,
@@ -247,13 +283,16 @@ class FlowService {
    * List nodes for a flow.
    * @param {number|string} flowId
    */
-  async getFlowNodes(flowId) {
+  async getFlowNodes(flowId, businessId = null, token = null) {
     const fid = Number(flowId);
+    if (businessId) await this.getFlow(fid, businessId, token);
     try {
-      const result = await flowRepository.fetchFlowNodes(fid);
+      const result = await flowRepository.fetchFlowNodes(fid, token);
       return result.items || result || [];
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       await logService.logCaution(`Main Engine getFlowNodes offline (${err.message}). Serving local memory fallback.`, {
+        business_id: businessId,
         context: { flow_id: fid }
       });
       const nodeMap = devNodes.get(fid) || new Map();
@@ -266,19 +305,22 @@ class FlowService {
    * @param {number|string} flowId
    * @param {Object} nodeData
    */
-  async createFlowNode(flowId, nodeData) {
+  async createFlowNode(flowId, nodeData, businessId = null, token = null) {
     const fid = Number(flowId);
+    if (businessId) await this.getFlow(fid, businessId, token);
     try {
-      return await flowRepository.createFlowNode(fid, nodeData);
+      return await flowRepository.createFlowNode(fid, { ...(nodeData || {}), ...(businessId ? { business_id: businessId } : {}) }, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       await logService.logCaution(`Main Engine createFlowNode offline (${err.message}). Persisting to dev memory store.`, {
+        business_id: businessId,
         context: { flow_id: fid, node_key: nodeData.node_key }
       });
       const nodeId = nextDevNodeId++;
       const node = {
         id: nodeId,
         flow_id: fid,
-        business_id: nodeData.business_id || 1,
+        business_id: businessId ?? null,
         node_key: nodeData.node_key || `node_${nodeId}`,
         node_type: nodeData.node_type || 'say_text',
         name: nodeData.name || 'Untitled Node',
@@ -299,21 +341,37 @@ class FlowService {
    * Fetch a node by ID.
    * @param {number|string} nodeId
    */
-  async getFlowNode(nodeId) {
+  async getFlowNode(nodeId, businessId = null, token = null) {
     const nid = Number(nodeId);
     try {
-      return await flowRepository.fetchFlowNodeById(nid);
-    } catch (err) {
-      for (const nodeMap of devNodes.values()) {
-        if (nodeMap.has(nid)) return nodeMap.get(nid);
+      const node = await flowRepository.fetchFlowNodeById(nid, token);
+      if (businessId && node) {
+        if (node.business_id != null && Number(node.business_id) !== Number(businessId)) {
+          const err = new Error(`Flow node #${nid} not found.`);
+          err.status = 404;
+          throw err;
+        }
+        if (node.flow_id) {
+          await this.getFlow(node.flow_id, businessId, token);
+        }
       }
-      return {
-        id: nid,
-        name: `Node #${nid}`,
-        node_type: 'say_text',
-        config: {},
-        created_at: new Date().toISOString()
-      };
+      return node;
+    } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
+      for (const nodeMap of devNodes.values()) {
+        if (nodeMap.has(nid)) {
+          const found = nodeMap.get(nid);
+          if (businessId && found.business_id != null && Number(found.business_id) !== Number(businessId)) {
+            const notFound = new Error(`Flow node #${nid} not found.`);
+            notFound.status = 404;
+            throw notFound;
+          }
+          return found;
+        }
+      }
+      const notFound = new Error(`Flow node #${nid} not found.`);
+      notFound.status = 404;
+      throw notFound;
     }
   }
 
@@ -322,11 +380,13 @@ class FlowService {
    * @param {number|string} nodeId
    * @param {Object} nodeData
    */
-  async updateFlowNode(nodeId, nodeData) {
+  async updateFlowNode(nodeId, nodeData, businessId = null, token = null) {
     const nid = Number(nodeId);
+    if (businessId) await this.getFlowNode(nid, businessId, token);
     try {
-      return await flowRepository.updateFlowNode(nid, nodeData);
+      return await flowRepository.updateFlowNode(nid, nodeData, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       for (const nodeMap of devNodes.values()) {
         if (nodeMap.has(nid)) {
           const existing = nodeMap.get(nid);
@@ -339,7 +399,9 @@ class FlowService {
           return updated;
         }
       }
-      return { id: nid, ...nodeData, updated_at: new Date().toISOString() };
+      const notFound = new Error(`Flow node #${nid} not found.`);
+      notFound.status = 404;
+      throw notFound;
     }
   }
 
@@ -347,18 +409,22 @@ class FlowService {
    * Delete a node by ID.
    * @param {number|string} nodeId
    */
-  async deleteFlowNode(nodeId) {
+  async deleteFlowNode(nodeId, businessId = null, token = null) {
     const nid = Number(nodeId);
+    if (businessId) await this.getFlowNode(nid, businessId, token);
     try {
-      return await flowRepository.deleteFlowNode(nid);
+      return await flowRepository.deleteFlowNode(nid, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       for (const nodeMap of devNodes.values()) {
         if (nodeMap.has(nid)) {
           nodeMap.delete(nid);
           return { message: 'Flow node deleted', id: nid };
         }
       }
-      return { message: 'Flow node deleted', id: nid };
+      const notFound = new Error(`Flow node #${nid} not found.`);
+      notFound.status = 404;
+      throw notFound;
     }
   }
 
@@ -370,13 +436,16 @@ class FlowService {
    * List edges for a flow.
    * @param {number|string} flowId
    */
-  async getFlowEdges(flowId) {
+  async getFlowEdges(flowId, businessId = null, token = null) {
     const fid = Number(flowId);
+    if (businessId) await this.getFlow(fid, businessId, token);
     try {
-      const result = await flowRepository.fetchFlowEdges(fid);
+      const result = await flowRepository.fetchFlowEdges(fid, token);
       return result.items || result || [];
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       await logService.logCaution(`Main Engine getFlowEdges offline (${err.message}). Serving local memory fallback.`, {
+        business_id: businessId,
         context: { flow_id: fid }
       });
       const edgeMap = devEdges.get(fid) || new Map();
@@ -389,19 +458,22 @@ class FlowService {
    * @param {number|string} flowId
    * @param {Object} edgeData
    */
-  async createFlowEdge(flowId, edgeData) {
+  async createFlowEdge(flowId, edgeData, businessId = null, token = null) {
     const fid = Number(flowId);
+    if (businessId) await this.getFlow(fid, businessId, token);
     try {
-      return await flowRepository.createFlowEdge(fid, edgeData);
+      return await flowRepository.createFlowEdge(fid, { ...(edgeData || {}), ...(businessId ? { business_id: businessId } : {}) }, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       await logService.logCaution(`Main Engine createFlowEdge offline (${err.message}). Persisting to dev memory store.`, {
+        business_id: businessId,
         context: { flow_id: fid, source: edgeData.source_node_id, target: edgeData.target_node_id }
       });
       const edgeId = nextDevEdgeId++;
       const edge = {
         id: edgeId,
         flow_id: fid,
-        business_id: edgeData.business_id || 1,
+        business_id: businessId ?? null,
         source_node_id: edgeData.source_node_id,
         target_node_id: edgeData.target_node_id,
         condition_type: edgeData.condition_type || 'always',
@@ -417,16 +489,54 @@ class FlowService {
     }
   }
 
+  async getFlowEdge(edgeId, businessId = null, token = null) {
+    const eid = Number(edgeId);
+    try {
+      const edge = await flowRepository.fetchFlowEdgeById(eid, token);
+      if (businessId && edge) {
+        if (edge.business_id != null && Number(edge.business_id) !== Number(businessId)) {
+          const notFound = new Error(`Flow edge #${eid} not found.`);
+          notFound.status = 404;
+          throw notFound;
+        }
+        if (edge.flow_id) {
+          await this.getFlow(edge.flow_id, businessId, token);
+        }
+      }
+      return edge;
+    } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
+      for (const edgeMap of devEdges.values()) {
+        if (edgeMap.has(eid)) {
+          const found = edgeMap.get(eid);
+          if (businessId && found.business_id != null && Number(found.business_id) !== Number(businessId)) {
+            const notFound = new Error(`Flow edge #${eid} not found.`);
+            notFound.status = 404;
+            throw notFound;
+          }
+          return found;
+        }
+      }
+      const notFound = new Error(`Flow edge #${eid} not found.`);
+      notFound.status = 404;
+      throw notFound;
+    }
+  }
+
   /**
    * Update an edge by ID.
    * @param {number|string} edgeId
    * @param {Object} edgeData
    */
-  async updateFlowEdge(edgeId, edgeData) {
+  async updateFlowEdge(edgeId, edgeData, businessId = null, token = null) {
     const eid = Number(edgeId);
+    if (businessId) {
+      await this.getFlowEdge(eid, businessId, token);
+    }
     try {
-      return await flowRepository.updateFlowEdge(eid, edgeData);
+      return await flowRepository.updateFlowEdge(eid, edgeData, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       for (const edgeMap of devEdges.values()) {
         if (edgeMap.has(eid)) {
           const existing = edgeMap.get(eid);
@@ -439,7 +549,9 @@ class FlowService {
           return updated;
         }
       }
-      return { id: eid, ...edgeData, updated_at: new Date().toISOString() };
+      const notFound = new Error(`Flow edge #${eid} not found.`);
+      notFound.status = 404;
+      throw notFound;
     }
   }
 
@@ -447,18 +559,24 @@ class FlowService {
    * Delete an edge by ID.
    * @param {number|string} edgeId
    */
-  async deleteFlowEdge(edgeId) {
+  async deleteFlowEdge(edgeId, businessId = null, token = null) {
     const eid = Number(edgeId);
+    if (businessId) {
+      await this.getFlowEdge(eid, businessId, token);
+    }
     try {
-      return await flowRepository.deleteFlowEdge(eid);
+      return await flowRepository.deleteFlowEdge(eid, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       for (const edgeMap of devEdges.values()) {
         if (edgeMap.has(eid)) {
           edgeMap.delete(eid);
           return { message: 'Flow edge deleted', id: eid };
         }
       }
-      return { message: 'Flow edge deleted', id: eid };
+      const notFound = new Error(`Flow edge #${eid} not found.`);
+      notFound.status = 404;
+      throw notFound;
     }
   }
 
@@ -470,11 +588,15 @@ class FlowService {
    * Validate flow topology.
    * @param {number|string} flowId
    */
-  async validateFlow(flowId) {
+  async validateFlow(flowId, businessId = null, token = null) {
     const fid = Number(flowId);
+    if (businessId) {
+      await this.getFlow(fid, businessId, token);
+    }
     try {
-      return await flowRepository.validateFlowInMainEngine(fid);
+      return await flowRepository.validateFlowInMainEngine(fid, token);
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       const nodeMap = devNodes.get(fid) || new Map();
       const nodes = Array.from(nodeMap.values());
       const hasStart = nodes.some(n => n.is_start);
@@ -492,24 +614,30 @@ class FlowService {
    * Publish flow atomically.
    * @param {number|string} flowId
    */
-  async publishFlow(flowId) {
+  async publishFlow(flowId, businessId = null, token = null, payload = null) {
     const fid = Number(flowId);
-    flowCache.delete(fid);
+    if (businessId) {
+      await this.getFlow(fid, businessId, token);
+    }
+    this._clearFlowCache(fid);
     try {
-      const result = await flowRepository.publishFlowInMainEngine(fid);
+      const result = await flowRepository.publishFlowInMainEngine(fid, token, payload);
       await logService.logSuccess(`Flow #${fid} published successfully in Main Engine.`, {
+        business_id: businessId,
         context: { flow_id: fid }
       });
       return result;
     } catch (err) {
+      if (err.status || !this._allowOfflineFallback()) throw err;
       await logService.logCaution(`Main Engine publishFlow offline (${err.message}). Simulating successful local publish.`, {
+        business_id: businessId,
         context: { flow_id: fid }
       });
       return {
         message: 'Flow published successfully',
         flow: {
           id: fid,
-          business_id: 1,
+          business_id: businessId ?? null,
           name: `Flow #${fid}`,
           status: 'published',
           version: 1,
@@ -562,6 +690,23 @@ class FlowService {
       return { outcome: mapped, isTerminal };
     }
 
+    // 1b. Check Flow Builder `menus` definitions if present
+    if (Array.isArray(flow?.menus)) {
+      for (const menu of flow.menus) {
+        const actions = Array.isArray(menu?.dtmfActions) ? menu.dtmfActions : [];
+        for (const act of actions) {
+          const actKey = String(act?.key ?? '').trim();
+          if (actKey === rawKey) {
+            const label = String(act?.businessAction || act?.nextStep || '').toLowerCase();
+            if (label.includes('confirm') || label.includes('accept')) return { outcome: 'confirmed', isTerminal: true };
+            if (label.includes('cancel') || label.includes('reject')) return { outcome: 'cancelled', isTerminal: true };
+            if (label.includes('transfer') || label.includes('agent')) return { outcome: 'transferred', isTerminal: true };
+            if (label.includes('reschedul')) return { outcome: 'rescheduled', isTerminal: false };
+          }
+        }
+      }
+    }
+
     // 2. Check nodes in the flow (gather_dtmf / gather_input nodes)
     const rawNodes = (flow && flow.nodes !== undefined) ? flow.nodes : (await this.getFlowNodes(fid).catch(() => []));
     const nodes = Array.isArray(rawNodes)
@@ -574,13 +719,14 @@ class FlowService {
       const branches = config.branches || config.options || config.key_mappings || [];
       if (Array.isArray(branches)) {
         for (const branch of branches) {
-          if (String(branch.key || branch.digit || branch.dtmf).trim() === rawKey) {
+          const rawBranchKey = branch.key ?? branch.digit ?? branch.dtmf ?? '';
+          if (String(rawBranchKey).trim() === rawKey) {
             const action = String(branch.action || branch.intent || branch.outcome || '').toLowerCase();
             if (action.includes('confirm') || action.includes('accept')) return { outcome: 'confirmed', isTerminal: true };
             if (action.includes('cancel') || action.includes('reject')) return { outcome: 'cancelled', isTerminal: true };
             if (action.includes('transfer') || action.includes('agent')) return { outcome: 'transferred', isTerminal: true };
-            if (action.includes('reschedul')) return { outcome: 'rescheduled', isTerminal: true };
-            if (action) return { outcome: action, isTerminal: true };
+            if (action.includes('reschedul')) return { outcome: 'rescheduled', isTerminal: false };
+            if (action) return { outcome: action, isTerminal: ['confirmed', 'cancelled', 'transferred'].includes(action) };
           }
         }
       }
@@ -616,7 +762,7 @@ class FlowService {
           return { outcome: 'transferred', isTerminal: true, targetNodeId: edge.target_node_id };
         }
         if (targetName.includes('reschedul')) {
-          return { outcome: 'rescheduled', isTerminal: true, targetNodeId: edge.target_node_id };
+          return { outcome: 'rescheduled', isTerminal: false, targetNodeId: edge.target_node_id };
         }
       }
     }

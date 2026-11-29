@@ -161,14 +161,32 @@ class CallHistoryService {
    * @returns {Promise<Object>}
    */
   async recordCall(callData) {
-    const historyId = await callRepository.createCallRecord(callData);
-    return {
-      success: true,
-      id: historyId,
-      call_session_id: callData.callSessionId,
-      customer_response: callData.customerResponse,
-      call_status: callData.callStatus
-    };
+    try {
+      const historyId = await callRepository.createCallRecord(callData);
+      return {
+        success: true,
+        id: historyId,
+        call_session_id: callData.callSessionId,
+        customer_response: callData.customerResponse,
+        call_status: callData.callStatus
+      };
+    } catch (err) {
+      // Idempotency: if this call session was already recorded, return the existing record
+      if (err.code === 'ER_DUP_ENTRY') {
+        const existing = await callRepository.findBySessionId(callData.callSessionId);
+        if (existing) {
+          return {
+            success: true,
+            id: existing.id,
+            call_session_id: existing.call_session_id,
+            customer_response: existing.customer_response,
+            call_status: existing.call_status,
+            duplicate: true
+          };
+        }
+      }
+      throw err;
+    }
   }
 }
 

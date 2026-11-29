@@ -9,6 +9,7 @@
 const path = require('path');
 const audioRepository = require('./repository');
 const logService = require('../log/service');
+const { sanitizeId } = require('../utils/validation');
 
 const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.m4a', '.webm']);
 const ALLOWED_AUDIO_MIMES = new Set([
@@ -81,18 +82,29 @@ const devAudioAssets = new Map([
 ]);
 
 class AudioService {
+  _requireBusinessId(businessId) {
+    const id = sanitizeId(businessId);
+    if (!id) {
+      const err = new Error('Valid business context is required.');
+      err.status = 403;
+      throw err;
+    }
+    return id;
+  }
+
   /**
    * List all audio assets for the active business.
    */
   async listAudioAssets(businessId, token) {
-    const remote = await audioRepository.fetchAudioAssets(businessId, token);
+    const bizId = this._requireBusinessId(businessId);
+    const remote = await audioRepository.fetchAudioAssets(bizId, token);
     if (remote && Array.isArray(remote.items)) {
       return remote;
     }
 
     // Dev fallback when Main Engine is disconnected
     return {
-      items: Array.from(devAudioAssets.values()).filter(a => Number(a.business_id) === Number(businessId))
+      items: Array.from(devAudioAssets.values()).filter(a => Number(a.business_id) === bizId)
     };
   }
 
@@ -100,9 +112,10 @@ class AudioService {
    * Get single audio asset by ID.
    */
   async getAudioAsset(id, token, businessId) {
+    const bizId = this._requireBusinessId(businessId);
     const remote = await audioRepository.fetchAudioAssetById(id, token);
     if (remote) {
-      if (businessId && remote.business_id !== undefined && Number(remote.business_id) !== Number(businessId)) {
+      if (remote.business_id !== undefined && Number(remote.business_id) !== bizId) {
         const err = new Error(`Audio asset #${id} not found.`);
         err.status = 404;
         throw err;
@@ -111,7 +124,7 @@ class AudioService {
     }
 
     const found = devAudioAssets.get(Number(id)) || Array.from(devAudioAssets.values()).find(a => String(a.id) === String(id));
-    if (!found || (businessId && Number(found.business_id) !== Number(businessId))) {
+    if (!found || Number(found.business_id) !== bizId) {
       const err = new Error(`Audio asset #${id} not found.`);
       err.status = 404;
       throw err;
@@ -123,13 +136,15 @@ class AudioService {
    * Upload audio asset to Main Engine via multipart form-data.
    */
   async uploadAudioAsset(businessId, file, fields = {}, token, actor = {}) {
+    const bizId = this._requireBusinessId(businessId);
     if (!file) {
       const err = new Error('Audio file is required for upload.');
       err.status = 400;
       throw err;
     }
 
-    const ext = path.extname(file.originalname || '').toLowerCase();
+    const safeFilename = path.basename(String(file.originalname || 'audio.wav')).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const ext = path.extname(safeFilename).toLowerCase();
     const mime = String(file.mimetype || '').toLowerCase();
     if (!ALLOWED_AUDIO_EXTS.has(ext) || (mime && !ALLOWED_AUDIO_MIMES.has(mime)) || !hasValidAudioSignature(file.buffer)) {
       const err = new Error('Invalid or unsupported audio file. Allowed formats: WAV, MP3, OGG, M4A, WEBM.');
@@ -145,27 +160,29 @@ class AudioService {
       throw err;
     }
 
+    const displayName = (typeof fields.name === 'string' && fields.name.trim()) ? fields.name.trim() : safeFilename;
+
     // Build Node native FormData
     const formData = new FormData();
-    formData.append('business_id', String(businessId));
+    formData.append('business_id', String(bizId));
     formData.append('category', category);
-    formData.append('name', fields.name || file.originalname);
-    formData.append('type', fields.type || 'upload');
+    formData.append('name', displayName);
+    formData.append('type', typeof fields.type === 'string' ? fields.type : 'upload');
 
     // Create a Blob from the file buffer
     const blob = new Blob([file.buffer], { type: file.mimetype || 'audio/wav' });
-    formData.append('file', blob, file.originalname);
+    formData.append('file', blob, safeFilename);
 
     const remote = await audioRepository.uploadAudioAsset(formData, token);
 
     const result = remote || {
       id: Date.now(),
-      business_id: businessId,
-      name: fields.name || file.originalname,
+      business_id: bizId,
+      name: displayName,
       category,
-      file_name: file.originalname,
+      file_name: safeFilename,
       duration: 15.0,
-      format: file.originalname.split('.').pop() || 'wav',
+      format: safeFilename.split('.').pop() || 'wav',
       file_size: file.size,
       status: 'ready',
       created_at: new Date().toISOString()
@@ -173,8 +190,8 @@ class AudioService {
 
     devAudioAssets.set(result.id, result);
 
-    await logService.logSuccess(`Audio asset '${result.name}' (${category}, ${file.size} bytes) uploaded for business #${businessId} by ${actor.email || 'vendor'}.`, {
-      business_id: businessId,
+    await logService.logSuccess(`Audio asset '${result.name}' (${category}, ${file.size} bytes) uploaded for business #${bizId} by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { audio_id: result.id, name: result.name, size: file.size }
     });
 
@@ -184,18 +201,15 @@ class AudioService {
   /**
    * Delete audio asset from Main Engine.
    */
-  async deleteAudioAsset(id, token, actor = {}, businessId = null) {
-    const existing = devAudioAssets.get(Number(id));
-    if (existing && businessId && Number(existing.business_id) !== Number(businessId)) {
-      const err = new Error(`Audio asset #${id} not found.`);
-      err.status = 404;
-      throw err;
-    }
+  async deleteAudioAsset(id, token, actor = {}, businessId) {
+    const bizId = this._requireBusinessId(businessId);
+    await this.getAudioAsset(id, token, bizId);
     const remote = await audioRepository.deleteAudioAsset(id, token);
 
     devAudioAssets.delete(Number(id));
 
     await logService.logSuccess(`Audio asset #${id} deleted by ${actor.email || 'vendor'}.`, {
+      business_id: bizId,
       context: { audio_id: id }
     });
 
@@ -205,8 +219,10 @@ class AudioService {
   /**
    * Fetch audio stream for inline browser playback.
    */
-  async getAudioStream(id, token) {
-    return audioRepository.fetchAudioStream(id, token);
+  async getAudioStream(id, token, businessId, rangeHeader = null) {
+    const bizId = this._requireBusinessId(businessId);
+    await this.getAudioAsset(id, token, bizId);
+    return audioRepository.fetchAudioStream(id, token, rangeHeader);
   }
 }
 

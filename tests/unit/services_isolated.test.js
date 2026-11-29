@@ -26,6 +26,12 @@ describe('Phase 1.6: Isolated Service Logic Unit Tests (Mocked Repos & Engine)',
   });
 
   it('authService enforces email/password presence and rejects forged non-dev tokens', async () => {
+    mock.method(authService, '_requestMainEngine', async () => {
+      const err = new Error('Unauthorized');
+      err.status = 401;
+      throw err;
+    });
+
     await assert.rejects(() => authService.login('', 'pass'), { status: 400 });
     await assert.rejects(() => authService.login('a@b.com', ''), { status: 400 });
     await assert.rejects(() => authService.refreshToken(' '), { status: 400 });

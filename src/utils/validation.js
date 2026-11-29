@@ -71,8 +71,14 @@ function pickAllowed(payload, allowedKeys = []) {
  * Safely coerce non-empty strings while rejecting arrays/objects with a clean 400 error.
  */
 function parseOptionalIsoDate(val, fieldName = 'date') {
-  if (val === undefined || val === null || String(val).trim() === '') return null;
-  const trimmed = String(val).trim();
+  if (val === undefined || val === null) return null;
+  if (typeof val !== 'string') {
+    const err = new Error(`Invalid ${fieldName} format. Expected ISO date string.`);
+    err.status = 400;
+    throw err;
+  }
+  const trimmed = val.trim();
+  if (!trimmed) return null;
   if (!VALID_ISO_DATE_RE.test(trimmed) || Number.isNaN(Date.parse(trimmed))) {
     const err = new Error(`Invalid ${fieldName} format. Expected ISO date (YYYY-MM-DD or YYYY-MM-DDTHH:mm:ssZ).`);
     err.status = 400;
@@ -81,11 +87,31 @@ function parseOptionalIsoDate(val, fieldName = 'date') {
   return trimmed;
 }
 
+/**
+ * Convert validated ISO date/datetime string into MySQL DATETIME string ('YYYY-MM-DD HH:MM:SS').
+ * Date-only inputs expand to start-of-day (00:00:00) or end-of-day (23:59:59).
+ */
+function toMysqlDateTime(val, { fieldName = 'date', endOfDay = false } = {}) {
+  const iso = parseOptionalIsoDate(val, fieldName);
+  if (!iso) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+    return `${iso} ${endOfDay ? '23:59:59' : '00:00:00'}`;
+  }
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    const err = new Error(`Invalid ${fieldName} timestamp.`);
+    err.status = 400;
+    throw err;
+  }
+  return d.toISOString().slice(0, 19).replace('T', ' ');
+}
+
 module.exports = {
   sanitizeId,
   validateIntParam,
   requirePlainObject,
   isPlainObject,
   pickAllowed,
-  parseOptionalIsoDate
+  parseOptionalIsoDate,
+  toMysqlDateTime
 };

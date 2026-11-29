@@ -77,8 +77,11 @@ class CallbackService {
         };
       }
 
-      // 3. Resolve Order (Delegated to OrderService)
-      const order = await orderService.findOrder(data.internal_order_id || order_id, dialed_number);
+      // 3. Resolve Order (Delegated to OrderService with tenant & phone tie-breakers)
+      const order = await orderService.findOrder(data.internal_order_id || order_id, dialed_number, {
+        businessId: data.business_id,
+        internalOrderId: data.internal_order_id
+      });
       if (!order) {
         await logService.logCaution(`Received callback for unknown order '${order_id}' / phone '${dialed_number}' (Session: ${sessionKey}).`, {
           context: { call_session_id: sessionKey, payload }
@@ -91,6 +94,22 @@ class CallbackService {
       }
 
       const businessId = order.business_id;
+
+      // Guard against delayed/duplicate webhooks arriving with a new call_session_id for an already terminal order
+      if (['confirmed', 'cancelled', 'transferred', 'dnc'].includes(order.call_status)) {
+        await logService.logCaution(
+          `Ignored callback (${sessionKey}) for Order #${order.id} already in terminal state '${order.call_status}'.`,
+          { business_id: businessId, context: { call_session_id: sessionKey, order_id: order.id, call_status: order.call_status } }
+        );
+        return {
+          success: true,
+          duplicate: true,
+          ignored_terminal: true,
+          order_id: order.id,
+          order_call_status: order.call_status,
+          message: `Order #${order.id} is already finalized ('${order.call_status}').`
+        };
+      }
 
       // 4. Fetch Business Settings (Delegated to OrderService)
       const settings = await orderService.getBusinessSettings(businessId) || {

@@ -62,7 +62,10 @@ class TestToolsRepository {
         body: payload
       });
     } catch (v2Err) {
-      // Fallback attempt to v3 runtime originate
+      if (v2Err.status && v2Err.status !== 404) {
+        throw v2Err;
+      }
+      // Fallback attempt to v3 runtime originate only when v2 endpoint does not exist (404) or transport offline
       return await this._requestMainEngine('/api/v3/runtime/calls/originate', {
         token,
         method: 'POST',

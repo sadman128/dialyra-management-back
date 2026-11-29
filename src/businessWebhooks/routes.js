@@ -10,11 +10,11 @@
 const express = require('express');
 const router = express.Router();
 const webhookService = require('./service');
-const { authenticate } = require('../auth/middleware');
-const { validateIntParam } = require('../utils/validation');
+const { authenticate, requireBusinessContext } = require('../auth/middleware');
+const { validateIntParam, requirePlainObject } = require('../utils/validation');
 
-// Protect ALL business webhook endpoints with Bearer authentication
-router.use(authenticate);
+// Protect ALL business webhook endpoints with Bearer authentication and business context
+router.use(authenticate, requireBusinessContext);
 router.param('id', validateIntParam('id', 'Webhook ID'));
 
 // Helper for extracting clean Bearer token
@@ -36,7 +36,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/v1/business-webhooks - Create a new webhook subscription
-router.post('/', async (req, res) => {
+router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
     const result = await webhookService.createWebhook(token, req.body, req.user, req.businessId);
@@ -66,7 +66,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // PUT /api/v1/business-webhooks/:id - Update webhook subscription
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
     const result = await webhookService.updateWebhook(token, req.params.id, req.body, req.user, req.businessId);

@@ -32,7 +32,9 @@ class DashboardService {
    * @returns {Promise<DashboardMetricsDTO>}
    */
   async getDashboardMetrics(token, user = {}, businessId = 1) {
-    const targetBusinessId = parseInt(businessId, 10) || 1;
+    const targetBusinessId = (businessId === null || businessId === undefined)
+      ? 0
+      : (parseInt(businessId, 10) || 0);
 
     // 1. Concurrently fetch unified metrics row (JOIN), recent calls (JOIN), and wallet credits
     const [row, rawCalls, billingResult] = await Promise.all([
@@ -129,9 +131,9 @@ class DashboardService {
     };
 
     // 3. Instantiate WalletRunwayDTO
-    const rawBalance = billingResult ? billingResult.balance : 2450.0;
+    const rawBalance = billingResult ? billingResult.balance : 0;
     const weeklySpend = Number(row.week_total_spend) || 0;
-    const averageDailySpend = weeklySpend > 0 ? Number((weeklySpend / 7).toFixed(2)) : 14.25;
+    const averageDailySpend = weeklySpend > 0 ? Number((weeklySpend / 7).toFixed(2)) : 0;
 
     const walletDTO = new WalletRunwayDTO({
       balance: rawBalance,
@@ -158,7 +160,9 @@ class DashboardService {
    * @returns {Promise<DashboardSummaryDTO>}
    */
   async getQuickSummary(businessId = 1) {
-    const targetBusinessId = parseInt(businessId, 10) || 1;
+    const targetBusinessId = (businessId === null || businessId === undefined)
+      ? 0
+      : (parseInt(businessId, 10) || 0);
     const row = await dashboardRepository.getQuickSummary(targetBusinessId);
 
     return new DashboardSummaryDTO({

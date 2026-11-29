@@ -8,10 +8,10 @@
 const express = require('express');
 const router = express.Router();
 const agentsService = require('./service');
-const { authenticate } = require('../auth/middleware');
-const { validateIntParam } = require('../utils/validation');
+const { authenticate, requireBusinessContext } = require('../auth/middleware');
+const { validateIntParam, requirePlainObject } = require('../utils/validation');
 
-router.use(authenticate);
+router.use(authenticate, requireBusinessContext);
 router.param('id', validateIntParam('id', 'Agent ID'));
 
 // GET /api/v1/agents - List all agents
@@ -30,7 +30,7 @@ router.get('/', async (req, res) => {
 });
 
 // POST /api/v1/agents - Create agent
-router.post('/', async (req, res) => {
+router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const created = await agentsService.createAgent(req.businessId, req.body, token, req.user);
@@ -60,7 +60,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // PUT /api/v1/agents/:id - Update agent
-router.put('/:id', async (req, res) => {
+router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const updated = await agentsService.updateAgent(req.params.id, req.body, token, req.user, req.businessId);
@@ -90,12 +90,12 @@ router.delete('/:id', async (req, res) => {
 });
 
 // POST /api/v1/agents/:id/availability - Set availability status
-router.post('/:id/availability', async (req, res) => {
+router.post('/:id/availability', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const { availability_status, status, reason } = req.body;
     const targetStatus = availability_status || status;
-    const result = await agentsService.setAvailability(req.params.id, targetStatus, reason, token);
+    const result = await agentsService.setAvailability(req.params.id, targetStatus, reason, token, req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

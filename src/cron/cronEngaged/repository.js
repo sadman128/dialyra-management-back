@@ -75,37 +75,45 @@ class CronEngagedRepository {
     try {
       await conn.beginTransaction();
 
-      if (shouldRetry) {
-        const delay = Math.max(0, parseInt(retryDelayMins, 10) || 5);
-        await conn.query(`
-          UPDATE \`call_queue\`
-          SET \`status\` = 'retry',
-              \`call_id\` = NULL,
-              \`db_time\` = NULL,
-              \`attempt_count\` = ?,
-              \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
-              \`updated_at\` = NOW()
-          WHERE \`id\` = ?
-        `, [newAttempt, delay, queueId]);
+      // Lock call_queue row if it still exists (a late terminal callback may have deleted it after claimTimedOutRow)
+      const [queueRows] = await conn.query(
+        'SELECT `id`, `status` FROM `call_queue` WHERE `id` = ? FOR UPDATE',
+        [queueId]
+      );
 
-        await conn.query(`
-          UPDATE \`orders\`
-          SET \`call_status\` = 'retry_scheduled',
-              \`retry_count\` = ?,
-              \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
-              \`updated_at\` = NOW()
-          WHERE \`id\` = ?
-        `, [newAttempt, delay, orderId]);
-      } else {
-        await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueId]);
-        await conn.query(`
-          UPDATE \`orders\`
-          SET \`call_status\` = 'failed',
-              \`retry_count\` = ?,
-              \`next_retry_at\` = NULL,
-              \`updated_at\` = NOW()
-          WHERE \`id\` = ?
-        `, [newAttempt, orderId]);
+      if (queueRows.length > 0) {
+        if (shouldRetry) {
+          const delay = Math.max(0, parseInt(retryDelayMins, 10) || 5);
+          await conn.query(`
+            UPDATE \`call_queue\`
+            SET \`status\` = 'retry',
+                \`call_id\` = NULL,
+                \`db_time\` = NULL,
+                \`attempt_count\` = ?,
+                \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+                \`updated_at\` = NOW()
+            WHERE \`id\` = ?
+          `, [newAttempt, delay, queueId]);
+
+          await conn.query(`
+            UPDATE \`orders\`
+            SET \`call_status\` = 'retry_scheduled',
+                \`retry_count\` = ?,
+                \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+                \`updated_at\` = NOW()
+            WHERE \`id\` = ? AND \`call_status\` NOT IN ('confirmed', 'cancelled', 'transferred', 'dnc')
+          `, [newAttempt, delay, orderId]);
+        } else {
+          await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueId]);
+          await conn.query(`
+            UPDATE \`orders\`
+            SET \`call_status\` = 'failed',
+                \`retry_count\` = ?,
+                \`next_retry_at\` = NULL,
+                \`updated_at\` = NOW()
+            WHERE \`id\` = ? AND \`call_status\` NOT IN ('confirmed', 'cancelled', 'transferred', 'dnc')
+          `, [newAttempt, orderId]);
+        }
       }
 
       // Release global engine capacity slot (+1)
@@ -122,6 +130,17 @@ class CronEngagedRepository {
     } finally {
       conn.release();
     }
+  }
+
+  /**
+   * Release one global engine capacity slot (+1).
+   * Used when claimTimedOutRow already consumed the 'engaged' state before a
+   * late callback could observe it, leaving the slot unreleased.
+   */
+  async releaseCapacitySlot() {
+    await db.query(
+      'UPDATE `engine_capacity` SET `available_calls` = LEAST(`max_concurrent_calls`, `available_calls` + 1) WHERE `id` = 1'
+    );
   }
 
   async fetchEngineCallHistory(callId) {

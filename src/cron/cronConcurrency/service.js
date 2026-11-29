@@ -65,7 +65,12 @@ class CronConcurrencyService {
           { context: { error: err.message } }
         );
       } else {
+        // Engine still offline — capacity already 0, suppress repeat error log but keep a caution trail
         await cronConcurrencyRepo.setCapacityZero();
+        await logService.logCaution(
+          `[ConcurrencyCron] Main Engine still unreachable (${err.message}). Outbound dialing remains paused.`,
+          { context: { error: err.message } }
+        );
       }
 
       return {

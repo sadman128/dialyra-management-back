@@ -38,9 +38,9 @@ async function up(conn) {
     await conn.query("ALTER TABLE `business_settings` ADD COLUMN `call_delay_mins` int(10) unsigned NOT NULL DEFAULT 0 AFTER `retry_delay_mins`");
   }
 
-  // 2. orders `'dnc'` enum support
+  // 2. orders `'dnc'` and `'no_auto_call'` enum support
   await conn.query(
-    "ALTER TABLE `orders` MODIFY COLUMN `call_status` enum('pending','queued','calling','retry_scheduled','confirmed','cancelled','transferred','failed','dnc') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending'"
+    "ALTER TABLE `orders` MODIFY COLUMN `call_status` enum('pending','queued','calling','retry_scheduled','confirmed','cancelled','transferred','failed','dnc','no_auto_call') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending'"
   );
 
   // 3. call_queue runtime semaphore columns
@@ -86,8 +86,8 @@ async function down(conn) {
     await conn.query('ALTER TABLE `call_queue` DROP COLUMN `call_id`');
   }
 
-  // Coerce any 'dnc' rows back before reverting enum safely
-  await conn.query("UPDATE `orders` SET `call_status` = 'pending' WHERE `call_status` = 'dnc'");
+  // Coerce any 'dnc' and 'no_auto_call' rows back before reverting enum safely
+  await conn.query("UPDATE `orders` SET `call_status` = 'pending' WHERE `call_status` IN ('dnc', 'no_auto_call')");
   await conn.query(
     "ALTER TABLE `orders` MODIFY COLUMN `call_status` enum('pending','queued','calling','retry_scheduled','confirmed','cancelled','transferred','failed') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending'"
   );

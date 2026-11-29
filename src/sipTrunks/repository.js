@@ -50,8 +50,9 @@ class SipTrunkRepository {
    * Fetch all SIP trunks from Main Engine.
    * Proxies to GET /api/v3/sip-trunks.
    */
-  async fetchTrunks(token) {
-    return this._requestMainEngine('/api/v3/sip-trunks', { token });
+  async fetchTrunks(token, businessId = null) {
+    const qs = businessId ? `?business_id=${encodeURIComponent(businessId)}` : '';
+    return this._requestMainEngine(`/api/v3/sip-trunks${qs}`, { token });
   }
 
   /**
