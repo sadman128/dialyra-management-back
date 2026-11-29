@@ -1,0 +1,491 @@
+'use strict';
+
+/**
+ * Order Service
+ * Business logic for persisting validated inbound orders and items to database.
+ */
+
+const crypto = require('crypto');
+const orderRepository = require('./repository');
+const logService = require('../log/service');
+const { assertPublicWebhookTarget } = require('../utils/urlSecurity');
+
+class OrderService {
+  /**
+   * Create an inbound order and its items in the database.
+   * 
+   * @param {Object} business - Business entity from business_settings
+   * @param {Object} dto - Canonical Order DTO from module normalizer
+   * @param {Array<Object>} resolvedItems - Products resolved by ProductService
+   * @param {string} normalizedPhone - E.164 formatted phone number
+   * @param {number} resolvedFlowId - IVR Flow ID (default or VIP override)
+   * @returns {Promise<Object>}
+   */
+  async createOrder({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId }) {
+    const businessId = business.business_id;
+    const externalOrderId = String(dto.external_order_id);
+
+    // 1. Idempotency Check: Verify if order was already recorded
+    const existing = await orderRepository.findByExternalOrderId(businessId, externalOrderId);
+    if (existing) {
+      await logService.logCaution(
+        `Duplicate order received: Vendor Order #${externalOrderId} is already recorded in Dialyra (Internal DB ID: #${existing.id}).`,
+        {
+          business_id: businessId,
+          context: {
+            external_order_id: externalOrderId,
+            existing_order_id: existing.id,
+            call_status: existing.call_status
+          }
+        }
+      );
+
+      return {
+        alreadyExists: true,
+        orderId: existing.id,
+        externalOrderId,
+        callStatus: existing.call_status,
+        message: 'Order already recorded in Dialyra.'
+      };
+    }
+
+    // 2. Check if Auto-Call is enabled and verify DNC (Do-Not-Call) suppression
+    let isDnc = false;
+    let dncReason = '';
+    if (business.dnc_list) {
+      try {
+        const dncArr = typeof business.dnc_list === 'string' ? JSON.parse(business.dnc_list) : business.dnc_list;
+        if (Array.isArray(dncArr)) {
+          const targetDigits = normalizedPhone.replace(/\D/g, '');
+          const match = dncArr.find(entry => {
+            const entryPhone = typeof entry === 'string' ? entry : (entry.phone || entry.normalizedPhone);
+            return entryPhone && String(entryPhone).replace(/\D/g, '') === targetDigits;
+          });
+          if (match) {
+            isDnc = true;
+            dncReason = typeof match === 'object' ? match.reason || 'Customer requested opt-out' : 'Customer requested opt-out';
+          }
+        }
+      } catch (_) {}
+    } else {
+      try {
+        const settingsRepository = require('../businessSettings/repository');
+        const match = await settingsRepository.findDncMatch(businessId, normalizedPhone);
+        if (match) {
+          isDnc = true;
+          dncReason = match.reason || 'Customer requested opt-out';
+        }
+      } catch (_) {}
+    }
+
+    const autoCallOn = (business.call_enabled === 1 || business.call_enabled === true) && !isDnc;
+    const callStatus = isDnc ? 'dnc' : (autoCallOn ? 'queued' : 'no_auto_call');
+    const callDelayMins = Math.max(0, parseInt(business.call_delay_mins, 10) || 0);
+
+    // Prepare Order Record Data
+    const orderRecord = {
+      business_id: businessId,
+      external_order_id: externalOrderId,
+      customer_name: dto.customer_name,
+      customer_phone: normalizedPhone,
+      delivery_address: dto.delivery_address || null,
+      order_total: dto.order_total || '0.00',
+      call_status: callStatus,
+      resolved_flow_id: resolvedFlowId,
+      order_data: dto,
+      enqueueCall: autoCallOn,
+      callDelayMins,
+      callback_status: isDnc ? 'not_required' : 'pending'
+    };
+
+    // 3. Atomically Insert Order, Items, and Call Queue
+    try {
+      const orderId = await orderRepository.createOrderWithItems(orderRecord, resolvedItems);
+
+      // 4. Log Success
+      await logService.logSuccess(
+        `Order created successfully: Vendor #${externalOrderId} -> Dialyra DB #${orderId} with ${resolvedItems.length} line items (Total: ৳${dto.order_total}).`,
+        {
+          business_id: businessId,
+          context: {
+            order_id: orderId,
+            external_order_id: externalOrderId,
+            customer_name: dto.customer_name,
+            customer_phone: normalizedPhone,
+            items_count: resolvedItems.length,
+            order_total: dto.order_total,
+            flow_id: resolvedFlowId,
+            dnc_suppressed: isDnc
+          }
+        }
+      );
+
+      // Log Call Queue / DNC status
+      if (isDnc) {
+        await logService.logCaution(
+          `Automated call suppressed for Order #${orderId} (Vendor #${externalOrderId}): Customer phone ${normalizedPhone} is on the store's Do-Not-Call (DNC) list (${dncReason}).`,
+          {
+            business_id: businessId,
+            context: { order_id: orderId, phone: normalizedPhone, reason: dncReason }
+          }
+        );
+      } else if (autoCallOn) {
+        await logService.logSuccess(
+          `Order #${orderId} (Vendor #${externalOrderId}) moved to call_queue with status 'queued' (Flow #${resolvedFlowId}).`,
+          {
+            business_id: businessId,
+            context: { order_id: orderId, status: 'queued', flow_id: resolvedFlowId, phone: normalizedPhone }
+          }
+        );
+      } else {
+        await logService.logCaution(
+          `Auto-call is disabled for store '${business.domain}'. Order #${orderId} saved as 'pending' without queueing.`,
+          {
+            business_id: businessId,
+            context: { order_id: orderId, status: 'pending' }
+          }
+        );
+      }
+
+      return {
+        success: true,
+        orderId,
+        externalOrderId,
+        status: 'created',
+        callStatus,
+        queued: autoCallOn,
+        dncSuppressed: isDnc,
+        message: isDnc
+          ? 'Order created successfully. Outbound calling suppressed (number is on DNC list).'
+          : 'Order created successfully in Dialyra.'
+      };
+
+    } catch (err) {
+      // Race condition safety guard: Check for ER_DUP_ENTRY
+      if (err.code === 'ER_DUP_ENTRY') {
+        const doubleChecked = await orderRepository.findByExternalOrderId(businessId, externalOrderId);
+        await logService.logCaution(
+          `Concurrent duplicate order detected for #${externalOrderId}. Responded cleanly.`,
+          { business_id: businessId }
+        );
+
+        return {
+          alreadyExists: true,
+          orderId: doubleChecked ? doubleChecked.id : null,
+          externalOrderId,
+          message: 'Order already recorded in Dialyra (concurrent request).'
+        };
+      }
+
+      await logService.logError(
+        `Database transaction failure while creating order #${externalOrderId}: ${err.message}`,
+        {
+          business_id: businessId,
+          context: { external_order_id: externalOrderId, error: err.message }
+        }
+      );
+      throw err;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Management & History Methods (Frontend Alignment)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * List paginated orders.
+   */
+  async listOrders(businessId, query = {}) {
+    const result = await orderRepository.listOrders(businessId, query);
+    return {
+      data: result.data.map(order => ({
+        id: order.id,
+        businessId: order.business_id,
+        externalOrderId: order.external_order_id,
+        customerName: order.customer_name,
+        customerPhone: order.customer_phone,
+        deliveryAddress: order.delivery_address,
+        orderTotal: `৳${Number(order.order_total).toLocaleString('en-US', { minimumFractionDigits: 0 })}`,
+        rawTotal: Number(order.order_total),
+        callStatus: order.call_status,
+        retryCount: order.retry_count,
+        resolvedFlowId: order.resolved_flow_id,
+        createdAt: order.created_at ? order.created_at.toISOString() : null
+      })),
+      total: result.total,
+      page: result.page,
+      limit: result.limit
+    };
+  }
+
+  /**
+   * Get detailed order by ID with line items.
+   */
+  async getOrderDetails(businessId, orderId) {
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      throw new Error(`Order #${orderId} not found.`);
+    }
+    return order;
+  }
+
+  /**
+   * List all call_queue rows (all statuses) for a business.
+   */
+  async listCallQueue(businessId) {
+    const rows = await orderRepository.listCallQueue(businessId);
+    return rows.map((r) => ({
+      id: r.id,
+      business_id: r.business_id,
+      order_id: r.order_id,
+      external_order_id: r.external_order_id || null,
+      customer_name: r.customer_name || 'Customer',
+      phone: r.customer_phone,
+      flow_id: r.flow_id,
+      call_id: r.call_id,
+      status: r.status,
+      order_call_status: r.order_call_status,
+      attempts: Number(r.attempt_count || 0),
+      max_attempts: Number(r.max_retry ?? 2) + 1,
+      next_attempt_at: r.next_attempt_at ? new Date(r.next_attempt_at).toISOString() : null,
+      updated_at: r.updated_at ? new Date(r.updated_at).toISOString() : null
+    }));
+  }
+
+  /**
+   * Change the resolved_flow_id for an order (only before moving to call_queue).
+   */
+  async updateOrderFlow(businessId, orderId, flowId) {
+    const parsedFlow = parseInt(flowId, 10);
+    if (isNaN(parsedFlow) || parsedFlow <= 0) {
+      const err = new Error('Valid positive flow_id is required.');
+      err.status = 400;
+      throw err;
+    }
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      const err = new Error(`Order #${orderId} not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (!['no_auto_call', 'pending', 'dnc'].includes(order.call_status)) {
+      const err = new Error(`Flow cannot be changed once order status is '${order.call_status}'.`);
+      err.status = 400;
+      throw err;
+    }
+    await orderRepository.updateOrderFlow(businessId, orderId, parsedFlow);
+    await logService.logSuccess(`Updated flow to #${parsedFlow} for Order #${orderId}.`, {
+      business_id: businessId,
+      context: { order_id: orderId, flow_id: parsedFlow }
+    });
+    return { success: true, order_id: orderId, resolved_flow_id: parsedFlow };
+  }
+
+  /**
+   * Manually enqueue an order with status 'no_auto_call' (or 'pending') into call_queue.
+   */
+  async enqueueManualCall(businessId, orderId) {
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      const err = new Error(`Order #${orderId} not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (!['no_auto_call', 'pending'].includes(order.call_status)) {
+      const err = new Error(`Order #${orderId} has status '${order.call_status}' and cannot be started as a new manual call.`);
+      err.status = 400;
+      throw err;
+    }
+    await orderRepository.requeueOrderCall(businessId, orderId);
+    await logService.logSuccess(`Manual call queued for Order #${orderId} (${order.external_order_id}).`, {
+      business_id: businessId,
+      context: { order_id: orderId, external_order_id: order.external_order_id }
+    });
+    return {
+      success: true,
+      queued: true,
+      orderId: String(orderId),
+      message: 'Order moved to call_queue for calling.'
+    };
+  }
+
+  /**
+   * Trigger a manual call retry for an order (allowed only on retryable/unanswered statuses).
+   */
+  async retryOrderCall(businessId, orderId) {
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      const err = new Error(`Order #${orderId} not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (['confirmed', 'cancelled', 'dnc', 'queued', 'calling'].includes(order.call_status)) {
+      const err = new Error(`Order #${orderId} has status '${order.call_status}' and cannot be retried.`);
+      err.status = 400;
+      throw err;
+    }
+
+    await orderRepository.requeueOrderCall(businessId, orderId);
+    await logService.logSuccess(`Manual call retry scheduled for Order #${orderId}.`, {
+      business_id: businessId,
+      context: { order_id: orderId }
+    });
+
+    return {
+      success: true,
+      queued: true,
+      orderId: String(orderId),
+      message: 'Call successfully re-queued for delivery.'
+    };
+  }
+
+  /**
+   * Find an order by internal ID, external_order_id, or phone.
+   * 
+   * @param {string|number} orderIdentifier 
+   * @param {string} [phone] 
+   * @returns {Promise<Object|null>}
+   */
+  async findOrder(orderIdentifier, phone) {
+    return await orderRepository.findOrderByIdentifier(orderIdentifier, phone);
+  }
+
+  /**
+   * Fetch business settings for retry and callback rules.
+   * 
+   * @param {number} businessId 
+   * @returns {Promise<Object|null>}
+   */
+  async getBusinessSettings(businessId) {
+    return await orderRepository.getBusinessSettings(businessId);
+  }
+
+  /**
+   * Transition order state and call_queue based on telephony outcome.
+   * Encapsulates order domain business logic.
+   * 
+   * @param {Object} order 
+   * @param {Object} outcomeData 
+   * @returns {Promise<Object>}
+   */
+  async handleCallOutcome(order, {
+    customerResponse,
+    orderCallStatus,
+    isTerminal,
+    settings,
+    attemptNumber,
+    dtmfKey,
+    durationSeconds = 0,
+    billsec = 0,
+    recordingUrl = null,
+    callSessionId
+  }) {
+    // 1. Calculate Retry Policy (computed in MySQL clock to prevent UTC/local skew)
+    let shouldRetry = false;
+    let delayMins = 0;
+
+    if (!isTerminal) {
+      const autoRetryEnabled = Boolean(settings.auto_retry);
+      const maxRetries = Number(settings.max_retry ?? 2);
+      delayMins = Math.max(0, Number(settings.retry_delay_mins || 5));
+
+      if (autoRetryEnabled && attemptNumber <= maxRetries) {
+        shouldRetry = true;
+      } else {
+        shouldRetry = false;
+        orderCallStatus = 'failed';
+      }
+    }
+
+    // 2. Commit Order & Queue State Atomically in Order Repository (+ release engine slot if engaged)
+    await orderRepository.updateOrderCallOutcome(order.id, {
+      orderCallStatus,
+      attemptCount: attemptNumber,
+      shouldRetry,
+      delayMins
+    });
+
+    // 3. Log Order Transition
+    await logService.logSuccess(
+      `Call outcome processed for Order #${order.id} (${order.external_order_id}): Outcome='${customerResponse}', DTMF='${dtmfKey || 'none'}', Status='${orderCallStatus}', Duration=${durationSeconds}s.`,
+      {
+        business_id: order.business_id,
+        context: {
+          order_id: order.id,
+          external_order_id: order.external_order_id,
+          call_session_id: callSessionId,
+          customer_response: customerResponse,
+          order_call_status: orderCallStatus,
+          attempt: attemptNumber,
+          should_retry: shouldRetry
+        }
+      }
+    );
+
+    // 4. Outbound Merchant Webhook (Fire & Forget / Async)
+    if (settings.callback_url) {
+      this._dispatchMerchantWebhook(settings.callback_url, settings.callback_secret, {
+        event: 'dialyra.call_completed',
+        order_id: order.external_order_id || String(order.id),
+        customer_phone: order.customer_phone,
+        customer_response: customerResponse,
+        call_status: orderCallStatus,
+        dtmf_key: dtmfKey,
+        duration_seconds: durationSeconds,
+        billsec,
+        recording_url: recordingUrl,
+        timestamp: new Date().toISOString()
+      }, order.id).catch(err => {
+        console.warn(`[MERCHANT_WEBHOOK_ERROR] Failed for order #${order.id}:`, err.message);
+      });
+    }
+
+    return {
+      order_id: order.id,
+      external_order_id: order.external_order_id,
+      customer_response: customerResponse,
+      order_call_status: orderCallStatus,
+      attempt: attemptNumber,
+      should_retry: shouldRetry,
+      retry_delay_mins: shouldRetry ? delayMins : null
+    };
+  }
+
+  /**
+   * Dispatch signed outbound webhook to the merchant store.
+   * 
+   * @param {string} url 
+   * @param {string|null} secret 
+   * @param {Object} data 
+   * @param {number} orderId 
+   */
+  async _dispatchMerchantWebhook(url, secret, data, orderId) {
+    try {
+      await assertPublicWebhookTarget(url);
+      const payloadString = JSON.stringify(data);
+      const headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Dialyra-Voice-Engine/1.0'
+      };
+
+      if (secret) {
+        const signature = crypto.createHmac('sha256', secret).update(payloadString).digest('hex');
+        headers['X-Dialyra-Signature'] = `sha256=${signature}`;
+      }
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: payloadString,
+        signal: AbortSignal.timeout(5000)
+      });
+
+      const status = res.ok ? 'sent' : 'failed';
+      await orderRepository.updateMerchantCallbackStatus(orderId, status);
+    } catch (err) {
+      await orderRepository.updateMerchantCallbackStatus(orderId, 'failed');
+    }
+  }
+}
+
+module.exports = new OrderService();

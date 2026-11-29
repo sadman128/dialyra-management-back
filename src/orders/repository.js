@@ -1,0 +1,500 @@
+'use strict';
+
+/**
+ * Order Repository
+ * Handles database operations for `orders` and `order_items` tables using ACID transactions.
+ */
+
+const db = require('../config/database');
+
+class OrderRepository {
+  /**
+   * Find an existing order by business ID and external order ID.
+   * 
+   * @param {number} businessId 
+   * @param {string} externalOrderId 
+   * @returns {Promise<Object|null>}
+   */
+  async findByExternalOrderId(businessId, externalOrderId) {
+    const [rows] = await db.query(`
+      SELECT 
+        id, 
+        business_id, 
+        external_order_id, 
+        customer_name, 
+        customer_phone, 
+        order_total, 
+        call_status, 
+        resolved_flow_id, 
+        created_at
+      FROM \`orders\`
+      WHERE \`business_id\` = ? AND \`external_order_id\` = ?
+      LIMIT 1
+    `, [businessId, String(externalOrderId)]);
+
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Atomically insert an order and its associated line items into the database.
+   * 
+   * @param {Object} orderData
+   * @param {Array<Object>} itemsData
+   * @returns {Promise<number>} Inserted order ID
+   */
+  async createOrderWithItems(orderData, itemsData = []) {
+    const conn = await db.getConnection();
+
+    try {
+      await conn.beginTransaction();
+
+      // 1. Insert Order Header Record
+      const [orderResult] = await conn.query(`
+        INSERT INTO \`orders\` (
+          \`business_id\`,
+          \`external_order_id\`,
+          \`customer_name\`,
+          \`customer_phone\`,
+          \`delivery_address\`,
+          \`order_total\`,
+          \`call_status\`,
+          \`resolved_flow_id\`,
+          \`order_data\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `, [
+        orderData.business_id,
+        orderData.external_order_id,
+        orderData.customer_name,
+        orderData.customer_phone,
+        orderData.delivery_address || null,
+        orderData.order_total,
+        orderData.call_status || 'pending',
+        orderData.resolved_flow_id,
+        orderData.order_data ? JSON.stringify(orderData.order_data) : null
+      ]);
+
+      const orderId = orderResult.insertId;
+
+      // 2. Insert Order Line Items
+      if (itemsData && itemsData.length > 0) {
+        const itemValues = itemsData.map(item => [
+          orderId,
+          item.product_id, // Internal product ID from products table
+          item.product_name,
+          item.unit_price,
+          item.quantity,
+          item.subtotal
+        ]);
+
+        await conn.query(`
+          INSERT INTO \`order_items\` (
+            \`order_id\`,
+            \`product_id\`,
+            \`product_name\`,
+            \`unit_price\`,
+            \`quantity\`,
+            \`subtotal\`
+          ) VALUES ?
+        `, [itemValues]);
+      }
+
+      // 3. Auto-Call Enqueue: ONLY if auto call is on (enqueueCall === true)
+      // Respects vendor-configured call_delay_mins (0 = immediate, >0 = delayed next_attempt_at via MySQL clock)
+      if (orderData.enqueueCall === true) {
+        const delayMins = Math.max(0, parseInt(orderData.callDelayMins, 10) || 0);
+        await conn.query(`
+          INSERT INTO \`call_queue\` (
+            \`business_id\`,
+            \`order_id\`,
+            \`customer_phone\`,
+            \`flow_id\`,
+            \`call_id\`,
+            \`db_time\`,
+            \`status\`,
+            \`attempt_count\`,
+            \`next_attempt_at\`
+          ) VALUES (?, ?, ?, ?, NULL, NULL, 'queued', 0, DATE_ADD(NOW(), INTERVAL ? MINUTE))
+          ON DUPLICATE KEY UPDATE 
+            \`status\` = 'queued',
+            \`call_id\` = NULL,
+            \`db_time\` = NULL,
+            \`attempt_count\` = 0,
+            \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE)
+        `, [
+          orderData.business_id,
+          orderId,
+          orderData.customer_phone,
+          orderData.resolved_flow_id,
+          delayMins,
+          delayMins
+        ]);
+      }
+
+      await conn.commit();
+      return orderId;
+
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Management Queries (Frontend Alignment)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * List paginated orders for a business.
+   * Optimized: Computes exact total count in the same query using COUNT(*) OVER() window function.
+   */
+  async listOrders(businessId, { page = 1, limit = 20, status, search } = {}) {
+    const validPage = Math.max(1, parseInt(page, 10) || 1);
+    const validLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+    const offset = (validPage - 1) * validLimit;
+
+    let whereClause = 'WHERE `business_id` = ?';
+    const whereParams = [businessId];
+
+    if (status && status !== 'all') {
+      whereClause += ' AND `call_status` = ?';
+      whereParams.push(String(status));
+    }
+
+    if (search && String(search).trim().length > 0) {
+      const searchPattern = `%${String(search).trim()}%`;
+      whereClause += ' AND (`customer_name` LIKE ? OR `customer_phone` LIKE ? OR `external_order_id` LIKE ?)';
+      whereParams.push(searchPattern, searchPattern, searchPattern);
+    }
+
+    const sql = `SELECT *, COUNT(*) OVER() AS full_count FROM \`orders\` ${whereClause} ORDER BY \`id\` DESC LIMIT ? OFFSET ?`;
+    const [rows] = await db.query(sql, [...whereParams, validLimit, offset]);
+
+    let total = 0;
+    if (rows && rows.length > 0) {
+      total = Number(rows[0].full_count || 0);
+    } else if (validPage > 1) {
+      // Fallback count query preserving exact active filters when page exceeds range
+      const [countResult] = await db.query(`SELECT COUNT(*) AS total FROM \`orders\` ${whereClause}`, whereParams);
+      total = countResult[0] ? Number(countResult[0].total) : 0;
+    }
+
+    return {
+      data: rows,
+      total,
+      page: validPage,
+      limit: validLimit
+    };
+  }
+
+  /**
+   * Find order by internal ID including its line items.
+   * Optimized: Multi-table SQL LEFT JOIN retrieves order, order_items, and product metadata in 1 query.
+   */
+  async findOrderWithItems(businessId, orderId) {
+    const [rows] = await db.query(`
+      SELECT 
+        o.*,
+        oi.id AS item_id,
+        oi.product_id,
+        oi.product_name,
+        oi.unit_price,
+        oi.quantity,
+        oi.subtotal,
+        p.external_product_id
+      FROM \`orders\` o
+      LEFT JOIN \`order_items\` oi ON o.id = oi.order_id
+      LEFT JOIN \`products\` p ON oi.product_id = p.id
+      WHERE o.\`business_id\` = ? AND o.\`id\` = ?
+    `, [businessId, orderId]);
+
+    if (!rows || rows.length === 0) return null;
+
+    const first = rows[0];
+    const order = {
+      id: first.id,
+      business_id: first.business_id,
+      external_order_id: first.external_order_id,
+      customer_name: first.customer_name,
+      customer_phone: first.customer_phone,
+      delivery_address: first.delivery_address,
+      order_total: first.order_total,
+      call_status: first.call_status,
+      retry_count: first.retry_count,
+      next_retry_at: first.next_retry_at,
+      resolved_flow_id: first.resolved_flow_id,
+      callback_status: first.callback_status,
+      callback_sent_at: first.callback_sent_at,
+      order_data: first.order_data,
+      created_at: first.created_at,
+      updated_at: first.updated_at,
+      items: []
+    };
+
+    for (const r of rows) {
+      if (r.item_id) {
+        order.items.push({
+          id: r.item_id,
+          order_id: order.id,
+          product_id: r.product_id,
+          product_name: r.product_name,
+          unit_price: r.unit_price,
+          quantity: r.quantity,
+          subtotal: r.subtotal,
+          external_product_id: r.external_product_id
+        });
+      }
+    }
+
+    return order;
+  }
+
+  /**
+   * List all rows in `call_queue` for a business (all statuses), joined with `orders`.
+   */
+  async listCallQueue(businessId) {
+    const [rows] = await db.query(`
+      SELECT
+        cq.id,
+        cq.business_id,
+        cq.order_id,
+        cq.customer_phone,
+        cq.flow_id,
+        cq.call_id,
+        cq.db_time,
+        cq.status,
+        cq.attempt_count,
+        cq.next_attempt_at,
+        cq.created_at,
+        cq.updated_at,
+        o.external_order_id,
+        o.customer_name,
+        o.call_status AS order_call_status,
+        bs.max_retry
+      FROM \`call_queue\` cq
+      LEFT JOIN \`orders\` o ON cq.order_id = o.id
+      LEFT JOIN \`business_settings\` bs ON cq.business_id = bs.business_id
+      WHERE cq.\`business_id\` = ?
+      ORDER BY cq.\`updated_at\` DESC, cq.\`id\` DESC
+    `, [businessId]);
+    return rows;
+  }
+
+  /**
+   * Update resolved_flow_id on an order (and on any queued call_queue row).
+   */
+  async updateOrderFlow(businessId, orderId, flowId) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [res] = await conn.query(
+        'UPDATE `orders` SET `resolved_flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?',
+        [flowId, businessId, orderId]
+      );
+      if (res.affectedRows === 0) {
+        await conn.rollback();
+        return false;
+      }
+      await conn.query(
+        'UPDATE `call_queue` SET `flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `order_id` = ?',
+        [flowId, businessId, orderId]
+      );
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Requeue an order for a manual call retry.
+   */
+  async requeueOrderCall(businessId, orderId) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // 1. Re-queue order while preserving prior retry_count so attempt_number keeps incrementing
+      const [orderRes] = await conn.query(`
+        UPDATE \`orders\` 
+        SET \`call_status\` = 'queued', \`next_retry_at\` = NOW() 
+        WHERE \`business_id\` = ? AND \`id\` = ?
+      `, [businessId, orderId]);
+
+      if (orderRes.affectedRows === 0) {
+        throw new Error(`Order #${orderId} not found.`);
+      }
+
+      // Fetch order details for queue insertion
+      const [orderRows] = await conn.query(`
+        SELECT customer_phone, resolved_flow_id, retry_count FROM \`orders\` WHERE \`id\` = ?
+      `, [orderId]);
+      const o = orderRows[0];
+      const priorAttempts = Number(o.retry_count || 0);
+
+      // 2. Insert or update call_queue row (preserving attempt_count across retries)
+      await conn.query(`
+        INSERT INTO \`call_queue\` (\`business_id\`, \`order_id\`, \`customer_phone\`, \`flow_id\`, \`call_id\`, \`db_time\`, \`status\`, \`attempt_count\`, \`next_attempt_at\`)
+        VALUES (?, ?, ?, ?, NULL, NULL, 'queued', ?, NOW())
+        ON DUPLICATE KEY UPDATE 
+          \`status\` = 'queued',
+          \`call_id\` = NULL,
+          \`db_time\` = NULL,
+          \`attempt_count\` = GREATEST(\`attempt_count\`, VALUES(\`attempt_count\`)),
+          \`next_attempt_at\` = NOW()
+      `, [businessId, orderId, o.customer_phone, o.resolved_flow_id, priorAttempts]);
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Find an order by internal ID, external_order_id, or phone.
+   * 
+   * @param {string|number} orderIdentifier 
+   * @param {string} [phone] 
+   * @returns {Promise<Object|null>}
+   */
+  async findOrderByIdentifier(orderIdentifier, phone) {
+    if (!orderIdentifier && !phone) return null;
+
+    let sql = 'SELECT * FROM `orders` WHERE 1=1';
+    const params = [];
+
+    if (orderIdentifier) {
+      const isNum = !isNaN(Number(orderIdentifier));
+      if (isNum) {
+        sql += ' AND (id = ? OR external_order_id = ?)';
+        params.push(Number(orderIdentifier), String(orderIdentifier));
+      } else {
+        sql += ' AND external_order_id = ?';
+        params.push(String(orderIdentifier));
+      }
+    } else if (phone) {
+      sql += ' AND customer_phone = ? ORDER BY id DESC LIMIT 1';
+      params.push(phone);
+    }
+
+    sql += ' LIMIT 1';
+    const [rows] = await db.query(sql, params);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Update order call status, transition call_queue atomically, and release engine capacity if engaged.
+   * Uses MySQL clock (DATE_ADD(NOW(), ...)) to eliminate UTC/timezone drift.
+   *
+   * @param {number} orderId
+   * @param {Object} data
+   * @returns {Promise<boolean>}
+   */
+  async updateOrderCallOutcome(orderId, { orderCallStatus, attemptCount, shouldRetry, delayMins = 5 }) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      // 1. Lock call_queue row first (prevents race with engaged_cron timeout handler)
+      const [qRows] = await conn.query(
+        'SELECT id, status FROM `call_queue` WHERE `order_id` = ? FOR UPDATE',
+        [orderId]
+      );
+      const wasEngaged = qRows.length > 0 && qRows[0].status === 'engaged';
+
+      // 2. Update orders table using MySQL clock
+      if (shouldRetry) {
+        await conn.query(`
+          UPDATE \`orders\`
+          SET \`call_status\` = ?,
+              \`retry_count\` = ?,
+              \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+              \`updated_at\` = NOW()
+          WHERE \`id\` = ?
+        `, [orderCallStatus, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
+      } else {
+        await conn.query(`
+          UPDATE \`orders\`
+          SET \`call_status\` = ?,
+              \`retry_count\` = ?,
+              \`next_retry_at\` = NULL,
+              \`updated_at\` = NOW()
+          WHERE \`id\` = ?
+        `, [orderCallStatus, attemptCount, orderId]);
+      }
+
+      // 3. Queue state transition (clear call_id and db_time on retry)
+      if (shouldRetry && qRows.length > 0) {
+        await conn.query(`
+          UPDATE \`call_queue\`
+          SET \`status\` = 'retry',
+              \`call_id\` = NULL,
+              \`db_time\` = NULL,
+              \`attempt_count\` = ?,
+              \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+              \`updated_at\` = NOW()
+          WHERE \`order_id\` = ?
+        `, [attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
+      } else if (!shouldRetry && qRows.length > 0) {
+        await conn.query('DELETE FROM `call_queue` WHERE `order_id` = ?', [orderId]);
+      }
+
+      // 4. Release global engine capacity slot (+1) ONLY if this row was actively engaged
+      if (wasEngaged) {
+        await conn.query(`
+          UPDATE \`engine_capacity\`
+          SET \`available_calls\` = LEAST(\`max_concurrent_calls\`, \`available_calls\` + 1)
+          WHERE \`id\` = 1
+        `);
+      }
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Update merchant outbound webhook delivery status on order.
+   * 
+   * @param {number} orderId 
+   * @param {string} status 
+   */
+  async updateMerchantCallbackStatus(orderId, status) {
+    await db.query(`
+      UPDATE \`orders\`
+      SET \`callback_status\` = ?,
+          \`callback_sent_at\` = NOW(),
+          \`updated_at\` = NOW()
+      WHERE \`id\` = ?
+    `, [status, orderId]);
+  }
+
+  /**
+   * Fetch business settings for retry and callback rules.
+   * 
+   * @param {number} businessId 
+   * @returns {Promise<Object|null>}
+   */
+  async getBusinessSettings(businessId) {
+    const [rows] = await db.query(
+      'SELECT auto_retry, retry_delay_mins, max_retry, callback_url, callback_secret FROM `business_settings` WHERE `business_id` = ? LIMIT 1',
+      [businessId]
+    );
+    return rows.length > 0 ? rows[0] : null;
+  }
+}
+
+module.exports = new OrderRepository();

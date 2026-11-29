@@ -1,0 +1,31 @@
+{
+  "name": "dialyra-backend-middleware",
+  "version": "1.0.0",
+  "description": "Dialyra Voice AI E-Commerce Management Middleware",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "db:init": "node scripts/init_db.js",
+    "migrate:up": "node migrations/runner.js up",
+    "migrate:down": "node migrations/runner.js down",
+    "migrate:status": "node migrations/runner.js status",
+    "lint": "node scripts/check_guardrails.js",
+    "audit:ci": "npm audit --audit-level=high",
+    "test": "node --test --test-concurrency=1 tests/unit/*.test.js tests/integration/*.test.js tests/security/*.test.js tests/concurrency/*.test.js tests/load/*.test.js",
+    "test:unit": "node --test tests/unit/*.test.js",
+    "test:integration": "node --test tests/integration/*.test.js",
+    "test:security": "node --test tests/security/*.test.js",
+    "test:concurrency": "node --test tests/concurrency/*.test.js",
+    "test:load": "node --test tests/load/*.test.js",
+    "test:coverage": "node --test --test-concurrency=1 --experimental-test-coverage --test-coverage-include=\"src/**\" tests/unit/*.test.js tests/integration/*.test.js tests/security/*.test.js tests/concurrency/*.test.js tests/load/*.test.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "multer": "^2.5.0",
+    "mysql2": "^3.12.0",
+    "read-excel-file": "^9.3.20"
+  }
+}

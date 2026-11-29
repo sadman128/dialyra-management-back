@@ -1,0 +1,136 @@
+'use strict';
+
+/**
+ * Cron Engaged Repository
+ * Monitors in-flight 'engaged' calls using MySQL clock (`db_time`), atomically locks timeouts,
+ * reconciles missed callbacks, triggers Asterisk hangup, and releases engine capacity.
+ */
+
+const db = require('../../config/database');
+const engineClient = require('../../utils/engineClient');
+
+class CronEngagedRepository {
+  /**
+   * Fetch all currently engaged calls with elapsed duration computed by MySQL's clock.
+   *
+   * @returns {Promise<Array<Object>>}
+   */
+  async getEngagedCalls() {
+    const [rows] = await db.query(`
+      SELECT 
+        cq.id AS queue_id,
+        cq.business_id,
+        cq.order_id,
+        cq.customer_phone,
+        cq.flow_id,
+        cq.call_id,
+        cq.db_time,
+        cq.attempt_count,
+        TIMESTAMPDIFF(SECOND, COALESCE(cq.db_time, cq.updated_at), NOW()) AS elapsed_seconds,
+        o.external_order_id,
+        o.retry_count,
+        bs.auto_retry,
+        bs.retry_delay_mins,
+        bs.max_retry
+      FROM \`call_queue\` cq
+      INNER JOIN \`orders\` o ON cq.order_id = o.id
+      INNER JOIN \`business_settings\` bs ON cq.business_id = bs.business_id
+      WHERE cq.status = 'engaged'
+      ORDER BY cq.db_time ASC, cq.id ASC
+    `);
+    return rows;
+  }
+
+  /**
+   * Atomically claim a timed-out 'engaged' row (>= timeoutSeconds).
+   * Temporarily sets status='retry' and next_attempt_at 1 hour ahead so neither retry_cron
+   * nor dialyra-callback nor another engaged_cron worker can touch it mid-hangup.
+   *
+   * @param {number} queueId
+   * @param {number} [timeoutSeconds=300]
+   * @returns {Promise<boolean>}
+   */
+  async claimTimedOutRow(queueId, timeoutSeconds = 300) {
+    const [res] = await db.query(`
+      UPDATE \`call_queue\`
+      SET \`status\` = 'retry',
+          \`db_time\` = NULL,
+          \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL 60 MINUTE),
+          \`updated_at\` = NOW()
+      WHERE \`id\` = ?
+        AND \`status\` = 'engaged'
+        AND TIMESTAMPDIFF(SECOND, COALESCE(\`db_time\`, \`updated_at\`), NOW()) >= ?
+    `, [queueId, timeoutSeconds]);
+
+    return (res.affectedRows || 0) > 0;
+  }
+
+  /**
+   * Finalize retry scheduling or exhaustion AND release +1 capacity slot atomically.
+   *
+   * @param {Object} params
+   */
+  async finalizeTimedOutCallAndReleaseSlot({ queueId, orderId, newAttempt, shouldRetry, retryDelayMins }) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      if (shouldRetry) {
+        const delay = Math.max(0, parseInt(retryDelayMins, 10) || 5);
+        await conn.query(`
+          UPDATE \`call_queue\`
+          SET \`status\` = 'retry',
+              \`call_id\` = NULL,
+              \`db_time\` = NULL,
+              \`attempt_count\` = ?,
+              \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+              \`updated_at\` = NOW()
+          WHERE \`id\` = ?
+        `, [newAttempt, delay, queueId]);
+
+        await conn.query(`
+          UPDATE \`orders\`
+          SET \`call_status\` = 'retry_scheduled',
+              \`retry_count\` = ?,
+              \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
+              \`updated_at\` = NOW()
+          WHERE \`id\` = ?
+        `, [newAttempt, delay, orderId]);
+      } else {
+        await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueId]);
+        await conn.query(`
+          UPDATE \`orders\`
+          SET \`call_status\` = 'failed',
+              \`retry_count\` = ?,
+              \`next_retry_at\` = NULL,
+              \`updated_at\` = NOW()
+          WHERE \`id\` = ?
+        `, [newAttempt, orderId]);
+      }
+
+      // Release global engine capacity slot (+1)
+      await conn.query(`
+        UPDATE \`engine_capacity\`
+        SET \`available_calls\` = LEAST(\`max_concurrent_calls\`, \`available_calls\` + 1)
+        WHERE \`id\` = 1
+      `);
+
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  async fetchEngineCallHistory(callId) {
+    return engineClient.fetchCallHistoryBySession(callId);
+  }
+
+  async hangupEngineCall(callId) {
+    return engineClient.hangupCall(callId);
+  }
+}
+
+module.exports = new CronEngagedRepository();

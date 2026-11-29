@@ -1,0 +1,416 @@
+'use strict';
+
+/**
+ * Authentication Service
+ * Proxies vendor authentication to the Main Engine (v3 / v2).
+ * Handles Dual-Token lifecycle (access_token + refresh_token) and Multi-Business context resolution.
+ * 
+ * Rules:
+ * 1. Registration is strictly forbidden/disabled — done manually by Main Engine administrators.
+ * 2. Authenticates credentials against Main Engine API v3/v2.
+ * 3. Fetches all businesses owned/managed by the vendor.
+ * 4. Ensures local business_settings exist for each associated business.
+ */
+
+const crypto = require('crypto');
+const db = require('../config/database');
+const logService = require('../log/service');
+
+const { safeParseJsonResponse } = require('../utils/engineClient');
+const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const DEFAULT_REVOCATION_TTL_MS = 24 * 60 * 60 * 1000;
+const MAX_REVOKED_TOKENS = 50000;
+const revokedTokens = new Map();
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+function extractJwtExpiryMs(token) {
+  const parts = String(token).split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+      if (payload && typeof payload.exp === 'number' && payload.exp > 0) {
+        return payload.exp * 1000;
+      }
+    } catch (_) {}
+  }
+  return Date.now() + DEFAULT_REVOCATION_TTL_MS;
+}
+
+class AuthService {
+  /**
+   * Explicit non-production opt-in gate for offline mock tokens.
+   * Never enabled in production or when ALLOW_DEV_MOCK_AUTH is unset.
+   */
+  _allowDevMockAuth() {
+    return process.env.NODE_ENV !== 'production' && process.env.ALLOW_DEV_MOCK_AUTH === 'true';
+  }
+
+  _getMainEngineUrl() {
+    return process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || MAIN_ENGINE_URL;
+  }
+
+  revokeToken(token) {
+    if (!token || typeof token !== 'string') return;
+    const now = Date.now();
+    // Prune expired entries if cache grows
+    if (revokedTokens.size >= MAX_REVOKED_TOKENS) {
+      for (const [k, exp] of revokedTokens.entries()) {
+        if (exp <= now) revokedTokens.delete(k);
+      }
+      if (revokedTokens.size >= MAX_REVOKED_TOKENS) {
+        const oldestKey = revokedTokens.keys().next().value;
+        if (oldestKey) revokedTokens.delete(oldestKey);
+      }
+    }
+    revokedTokens.set(hashToken(token.trim()), extractJwtExpiryMs(token.trim()));
+  }
+
+  isTokenRevoked(token) {
+    if (!token || typeof token !== 'string') return false;
+    const key = hashToken(token.trim());
+    const exp = revokedTokens.get(key);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      revokedTokens.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Helper to make HTTP requests to the Main Engine Auth & Business endpoints.
+   */
+  async _requestMainEngine(path, options = {}) {
+    const url = `${this._getMainEngineUrl()}${path}`;
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(options.token ? { 'Authorization': `Bearer ${options.token}` } : {}),
+      ...(options.headers || {})
+    };
+
+    try {
+      const res = await fetch(url, {
+        method: options.method || 'GET',
+        headers,
+        body: options.body ? JSON.stringify(options.body) : undefined
+      });
+
+      const data = await safeParseJsonResponse(res);
+
+      if (!res.ok) {
+        const errorMsg = data && (data.message || data.error) ? (data.message || data.error) : `HTTP ${res.status}`;
+        const error = new Error(errorMsg);
+        error.status = res.status;
+        error.data = data;
+        throw error;
+      }
+
+      return data;
+    } catch (err) {
+      if (err.status) throw err;
+      throw new Error(`Main Engine connection error: ${err.message}`);
+    }
+  }
+
+  /**
+   * Authenticate vendor with Main Engine.
+   * Returns access_token, refresh_token, user, and list of owned businesses.
+   * 
+   * @param {string} email
+   * @param {string} password
+   * @returns {Promise<Object>}
+   */
+  async login(email, password) {
+    if (!email || !email.trim()) {
+      const err = new Error('Email is required.');
+      err.status = 400;
+      throw err;
+    }
+    if (!password) {
+      const err = new Error('Password is required.');
+      err.status = 400;
+      throw err;
+    }
+
+    const normalizedEmail = email.trim().toLowerCase();
+    let mainEngineAuth;
+
+    try {
+      // 1. Authenticate against Main Engine v3 / v2
+      mainEngineAuth = await this._requestMainEngine('/api/v3/auth/login', {
+        method: 'POST',
+        body: { email: normalizedEmail, password }
+      });
+    } catch (err) {
+      // Fail-closed unless developer explicitly enables offline mock mode outside production
+      if (this._allowDevMockAuth() && err.message && err.message.includes('Main Engine connection error')) {
+        console.warn(`[AUTH] Main Engine offline at ${this._getMainEngineUrl()}. Emitting opted-in dev token.`);
+        mainEngineAuth = {
+          access_token: `mock_jwt_dev_${Date.now()}`,
+          refresh_token: `mock_refresh_dev_${Date.now()}`,
+          user: {
+            id: 1,
+            full_name: 'Apex Mart Vendor',
+            email: normalizedEmail,
+            role: 'general',
+            status: 'active'
+          },
+          business: {
+            id: 1,
+            name: 'Apex Mart BD',
+            slug: 'apexmartbd'
+          }
+        };
+      } else if (err.status) {
+        throw err;
+      } else {
+        const authErr = new Error('Authentication service temporarily unavailable.');
+        authErr.status = 503;
+        throw authErr;
+      }
+    }
+
+    const user = mainEngineAuth.user;
+    const accessToken = mainEngineAuth.access_token;
+    const refreshToken = mainEngineAuth.refresh_token;
+
+    // 2. Fetch all businesses associated with this vendor (Multi-Business context)
+    const businesses = await this.fetchVendorBusinesses(user.id, accessToken, mainEngineAuth.business);
+
+    // 3. Ensure local business_settings exist for each business
+    await this.ensureLocalBusinessSettings(businesses);
+
+    await logService.logSuccess(`Vendor logged in: ${normalizedEmail} (User #${user.id}) with access to ${businesses.length} store(s).`, {
+      context: { user_id: user.id, email: normalizedEmail, business_count: businesses.length }
+    });
+
+    return {
+      success: true,
+      access_token: accessToken,
+      refresh_token: refreshToken,
+      token_type: 'Bearer',
+      expires_in: 86400, // 24 hours
+      user: {
+        id: user.id,
+        full_name: user.full_name,
+        email: user.email,
+        role: user.role
+      },
+      businesses,
+      active_business: businesses[0] || null
+    };
+  }
+
+  /**
+   * Refresh expired access token using refresh_token.
+   * 
+   * @param {string} refreshToken 
+   * @returns {Promise<Object>}
+   */
+  async refreshToken(refreshToken) {
+    if (!refreshToken || !refreshToken.trim()) {
+      const err = new Error('refresh_token is required.');
+      err.status = 400;
+      throw err;
+    }
+
+    try {
+      const result = await this._requestMainEngine('/api/v2/auth/refresh', {
+        method: 'POST',
+        body: { refresh_token: refreshToken.trim() }
+      });
+
+      return {
+        success: true,
+        access_token: result.access_token,
+        refresh_token: result.refresh_token || refreshToken,
+        token_type: 'Bearer',
+        expires_in: 86400,
+        user: result.user
+      };
+    } catch (err) {
+      if (this._allowDevMockAuth() && err.message && err.message.includes('Main Engine connection error')) {
+        return {
+          success: true,
+          access_token: `mock_jwt_refreshed_${Date.now()}`,
+          refresh_token: refreshToken,
+          token_type: 'Bearer',
+          expires_in: 86400
+        };
+      }
+      if (err.status) throw err;
+      const authErr = new Error('Authentication refresh service unavailable.');
+      authErr.status = 503;
+      throw authErr;
+    }
+  }
+
+  /**
+   * Fetch all businesses owned or managed by the user from Main Engine.
+   * 
+   * @param {number} userId 
+   * @param {string} token 
+   * @param {Object} [fallbackBusiness]
+   * @returns {Promise<Array<Object>>}
+   */
+  async fetchVendorBusinesses(userId, token, fallbackBusiness) {
+    try {
+      const res = await this._requestMainEngine(`/api/v3/businesses?user_id=${userId}`, {
+        token
+      });
+
+      if (res && Array.isArray(res.items) && res.items.length > 0) {
+        return res.items.map(b => ({
+          id: b.id,
+          name: b.name,
+          slug: b.slug,
+          domain: b.domain || `${b.slug}.com`,
+          status: b.status || 'active',
+          role: b.owner_user_id === userId ? 'owner' : 'member'
+        }));
+      }
+    } catch (_) {}
+
+    // Fallback: check local business_settings
+    try {
+      const [localRows] = await db.query('SELECT business_id, domain FROM business_settings ORDER BY business_id ASC');
+      if (localRows.length > 0) {
+        return localRows.map(b => ({
+          id: b.business_id,
+          name: b.domain ? b.domain.replace(/\.[a-z]+$/, '').toUpperCase() : `Store #${b.business_id}`,
+          slug: `store-${b.business_id}`,
+          domain: b.domain,
+          status: 'active',
+          role: 'owner'
+        }));
+      }
+    } catch (_) {}
+
+    if (fallbackBusiness) {
+      return [{
+        id: fallbackBusiness.id || 1,
+        name: fallbackBusiness.name || 'Default Store',
+        slug: fallbackBusiness.slug || 'default-store',
+        domain: `${fallbackBusiness.slug || 'default'}.com`,
+        status: 'active',
+        role: 'owner'
+      }];
+    }
+
+    return [{
+      id: 1,
+      name: 'Apex Mart BD',
+      slug: 'apexmartbd',
+      domain: 'apexmartbd.com',
+      status: 'active',
+      role: 'owner'
+    }];
+  }
+
+  /**
+   * Ensure local database settings exist for each business returned from Main Engine.
+   * 
+   * @param {Array<Object>} businesses
+   */
+  async ensureLocalBusinessSettings(businesses) {
+    for (const b of businesses) {
+      try {
+        const [existing] = await db.query('SELECT business_id FROM business_settings WHERE business_id = ? LIMIT 1', [b.id]);
+        if (existing.length === 0) {
+          const secretCode = `slug_${Math.random().toString(36).substring(2, 10)}`;
+          await db.query(`
+            INSERT INTO business_settings (
+              business_id, business_code, domain, default_country_code, default_flow_id, call_enabled
+            ) VALUES (?, ?, ?, '+880', 101, 1)
+          `, [b.id, secretCode, b.domain || `${b.slug}.com`]);
+        }
+      } catch (err) {
+        console.error(`[AUTH] Failed to sync local business_settings for business #${b.id}:`, err.message);
+      }
+    }
+  }
+
+  /**
+   * Revoke current access token locally and propagate logout best-effort to Main Engine.
+   *
+   * @param {string|null} token
+   */
+  async logout(token) {
+    if (token) {
+      this.revokeToken(token);
+      try {
+        await this._requestMainEngine('/api/v3/auth/logout', { method: 'POST', token });
+      } catch (_) {
+        // Local denylist still invalidates token immediately even if upstream endpoint differs
+      }
+    }
+    return { success: true, message: 'Logged out successfully.' };
+  }
+
+  /**
+   * Validate a Bearer token.
+   * Extracts user and authorized businesses.
+   * 
+   * @param {string} token 
+   * @returns {Promise<Object>}
+   */
+  async verifyToken(token) {
+    if (!token || typeof token !== 'string') {
+      const err = new Error('No authorization token provided.');
+      err.status = 401;
+      throw err;
+    }
+
+    if (this.isTokenRevoked(token)) {
+      const err = new Error('Session token has been revoked. Please sign in again.');
+      err.status = 401;
+      throw err;
+    }
+
+    // Explicit non-production opt-in dev tokens only
+    if (this._allowDevMockAuth() && token.startsWith('mock_jwt_')) {
+      if (token.includes('_biz2_')) {
+        return {
+          id: 2,
+          email: 'vendor2@store2.com',
+          role: 'general',
+          allowed_business_ids: [2]
+        };
+      }
+      if (token.includes('_superuser_')) {
+        return {
+          id: 99,
+          email: 'admin@dialyra.com',
+          role: 'superuser',
+          allowed_business_ids: [1, 2]
+        };
+      }
+      return {
+        id: 1,
+        email: 'vendor@apexmartbd.com',
+        role: 'general',
+        allowed_business_ids: [1]
+      };
+    }
+
+    // Attempt token verification against Main Engine if online
+    try {
+      const user = await this._requestMainEngine('/api/v3/auth/me', { token });
+      return user;
+    } catch (err) {
+      if (err.status) {
+        // Main Engine explicitly rejected the token (e.g., 401 Unauthorized, 403 Forbidden)
+        throw err;
+      }
+      // Main Engine offline or unreachable — reject unverified non-dev token
+      const authErr = new Error('Invalid or unverified token. Main Engine authorization required.');
+      authErr.status = 401;
+      throw authErr;
+    }
+  }
+}
+
+module.exports = new AuthService();
