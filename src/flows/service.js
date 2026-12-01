@@ -212,13 +212,13 @@ class FlowService {
    * @param {number|string} flowId
    * @param {number} [businessId]
    */
-  async deleteFlow(flowId, businessId, token = null) {
+  async deleteFlow(flowId, businessId, token = null, localBusinessId = businessId) {
     let defaultFlowId = null;
     if (businessId) {
       await this.getFlow(flowId, businessId, token);
       try {
         const settingsRepo = require('../businessSettings/repository');
-        const settings = await settingsRepo.getSettings(businessId);
+        const settings = await settingsRepo.getSettings(localBusinessId);
         if (settings) {
           defaultFlowId = Number(settings.default_flow_id) || null;
           if (defaultFlowId === Number(flowId)) {
@@ -229,19 +229,19 @@ class FlowService {
         }
       } catch (guardErr) {
         if (guardErr.status) throw guardErr;
-        await logService.logCaution(`Could not fetch business settings for flow delete guard: ${guardErr.message}`, { business_id: businessId });
+        await logService.logCaution(`Could not fetch business settings for flow delete guard: ${guardErr.message}`, { business_id: localBusinessId });
       }
     }
 
     this._clearFlowCache(flowId);
     const result = await flowRepository.deleteFlowFromMainEngine(flowId, token);
-    if (businessId) {
+    if (localBusinessId) {
       if (defaultFlowId !== null) {
-        await flowRepository.reassignDeletedFlowReferences(businessId, flowId, defaultFlowId).catch((err) => {
-          logService.logCaution(`Failed to reassign product references after deleting flow #${flowId}: ${err.message}`, { business_id: businessId, context: { flow_id: flowId } });
+        await flowRepository.reassignDeletedFlowReferences(localBusinessId, flowId, defaultFlowId).catch((err) => {
+          logService.logCaution(`Failed to reassign product references after deleting flow #${flowId}: ${err.message}`, { business_id: localBusinessId, context: { flow_id: flowId } });
         });
       } else {
-        await logService.logCaution(`No default flow found for business #${businessId} — skipping product reference reassignment after deleting flow #${flowId}. Products may reference a deleted flow.`, { business_id: businessId, context: { flow_id: flowId } });
+        await logService.logCaution(`No default flow found for business #${localBusinessId} — skipping product reference reassignment after deleting flow #${flowId}. Products may reference a deleted flow.`, { business_id: localBusinessId, context: { flow_id: flowId } });
       }
     }
     await logService.logSuccess(`Flow #${flowId} deleted from Main Engine.`, {

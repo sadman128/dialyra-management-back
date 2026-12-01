@@ -26,7 +26,7 @@ class BusinessSettingsService {
       throw err;
     }
 
-    const meBiz = await settingsRepository.fetchMainEngineBusiness(token, businessId);
+    const meBiz = await settingsRepository.fetchMainEngineBusiness(token, raw.external_business_id || businessId);
     const meSettings = (meBiz && typeof meBiz.settings === 'object' && meBiz.settings) ? meBiz.settings : {};
 
     const appUrl = process.env.APP_URL || 'http://localhost:5000';
@@ -47,7 +47,8 @@ class BusinessSettingsService {
     const activeDays = raw.active_calling_days ? raw.active_calling_days.split(',') : ['Sat','Sun','Mon','Tue','Wed','Thu','Fri'];
 
     return {
-      business_id: raw.business_id,
+      business_id: raw.id,
+      external_business_id: raw.external_business_id,
       business_name: meBiz?.name || undefined,
       business_code: raw.business_code,
       platform: platform,
@@ -55,8 +56,8 @@ class BusinessSettingsService {
       webhook_url: webhookUrl,
       domain: raw.domain,
       phone: meBiz?.phone || '',
-      allow_global_sip_fallback: meBiz?.allow_global_sip_fallback !== undefined ? Boolean(meBiz.allow_global_sip_fallback) : true,
-      sip_login_prefix: meBiz?.sip_login_prefix || '',
+      allow_global_sip_fallback: Boolean(meBiz?.allow_global_sip_fallback),
+      sip_login_prefix: meBiz?.sip_login_prefix ?? null,
       default_country_code: raw.default_country_code || '+880',
       timezone: raw.timezone || meBiz?.timezone || 'Asia/Dhaka',
       call_enabled: Boolean(raw.call_enabled),
@@ -196,7 +197,7 @@ class BusinessSettingsService {
     if (updates.timezone) businessFields.timezone = updates.timezone;
     if (payload.phone !== undefined) businessFields.phone = String(payload.phone).trim();
     if (payload.allow_global_sip_fallback !== undefined) businessFields.allow_global_sip_fallback = Boolean(payload.allow_global_sip_fallback);
-    if (payload.sip_login_prefix !== undefined) businessFields.sip_login_prefix = String(payload.sip_login_prefix).trim();
+    if (payload.sip_login_prefix !== undefined) businessFields.sip_login_prefix = payload.sip_login_prefix ? String(payload.sip_login_prefix).trim() : null;
 
     if (updates.default_flow_id !== undefined) settingsFields.default_flow_id = updates.default_flow_id;
     if (updates.concurrent_calls !== undefined) settingsFields.max_concurrent_calls = updates.concurrent_calls;

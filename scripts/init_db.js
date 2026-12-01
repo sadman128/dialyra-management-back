@@ -36,7 +36,9 @@ async function initializeDatabase() {
     // 1. business_settings
     await db.query(`
       CREATE TABLE IF NOT EXISTS \`business_settings\` (
-        \`business_id\` bigint(20) unsigned NOT NULL,
+        \`id\` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+        \`external_business_id\` bigint(20) unsigned NOT NULL,
+        \`user_id\` bigint(20) unsigned DEFAULT NULL,
         \`business_code\` varchar(32) COLLATE utf8mb4_unicode_ci NOT NULL,
         \`domain\` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
         \`platform\` varchar(32) COLLATE utf8mb4_unicode_ci DEFAULT 'woocommerce',
@@ -56,7 +58,8 @@ async function initializeDatabase() {
         \`callback_secret\` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
         \`created_at\` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP,
         \`updated_at\` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-        PRIMARY KEY (\`business_id\`),
+        PRIMARY KEY (\`id\`),
+        UNIQUE KEY \`uq_external_business_id\` (\`external_business_id\`),
         UNIQUE KEY \`uq_biz_code\` (\`business_code\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
@@ -73,7 +76,7 @@ async function initializeDatabase() {
         UNIQUE KEY \`uq_dnc_biz_phone\` (\`business_id\`, \`phone\`),
         KEY \`ix_dnc_business\` (\`business_id\`),
         CONSTRAINT \`fk_dnc_business\` FOREIGN KEY (\`business_id\`)
-          REFERENCES \`business_settings\` (\`business_id\`) ON DELETE CASCADE
+          REFERENCES \`business_settings\` (\`id\`) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
@@ -91,7 +94,7 @@ async function initializeDatabase() {
         PRIMARY KEY (\`id\`),
         KEY \`ix_bh_business\` (\`business_id\`, \`is_active\`),
         CONSTRAINT \`fk_bh_business\` FOREIGN KEY (\`business_id\`) 
-          REFERENCES \`business_settings\` (\`business_id\`) ON DELETE CASCADE
+          REFERENCES \`business_settings\` (\`id\`) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `);
 
@@ -274,22 +277,17 @@ async function initializeDatabase() {
     await db.query('SET FOREIGN_KEY_CHECKS = 1;');
     console.log('✅ Core tables verified and ready.');
 
-    // -------------------------------------------------------------------------
-    // SEEDING MOCK DATA
-    // -------------------------------------------------------------------------
-    console.log('\n🌱 Seeding single business and mock schedule...');
-
     // 1. Single Business Settings
     // Brand new clean business code: apex_mart_77
     const NEW_BUSINESS_CODE = 'apex_mart_77';
     await db.query(`
       INSERT INTO \`business_settings\` (
-        \`business_id\`, \`business_code\`, \`domain\`, \`default_country_code\`, \`timezone\`,
+        \`id\`, \`external_business_id\`, \`user_id\`, \`business_code\`, \`domain\`, \`default_country_code\`, \`timezone\`,
         \`call_enabled\`, \`instant_call\`, \`concurrent_calls\`, \`auto_retry\`,
         \`retry_delay_mins\`, \`max_retry\`, \`default_flow_id\`, \`callback_url\`,
         \`callback_secret\`
       ) VALUES (
-        1, ?, 'apexmartbd.com', '+880', 'Asia/Dhaka',
+        1, 1, 1, ?, 'apexmartbd.com', '+880', 'Asia/Dhaka',
         1, 0, 2, 1,
         10, 2, 101, 'https://apexmartbd.com/wp-json/dialyra/v1/callback',
         'whsec_apex_prod_key_77'

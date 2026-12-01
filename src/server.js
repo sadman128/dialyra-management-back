@@ -31,7 +31,7 @@ app.use((_req, res, next) => {
 });
 
 // Scoped CORS allowlist (never responds with wildcard *)
-const allowedOrigins = (process.env.CORS_ORIGINS || 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173')
+const allowedOrigins = (process.env.CORS_ORIGINS || '')
   .split(',')
   .map((o) => o.trim())
   .filter(Boolean);

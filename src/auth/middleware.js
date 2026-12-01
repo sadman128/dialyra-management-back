@@ -11,6 +11,7 @@
 
 const crypto = require('crypto');
 const authService = require('./service');
+const db = require('../config/database');
 
 function safeConstantEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
@@ -111,7 +112,9 @@ async function authenticate(req, res, next) {
     // 2. Resolve Multi-Business Context
     // Priority: X-Business-ID header -> req.query.business_id -> req.body.business_id -> first allowed business
     const rawBizId = req.headers['x-business-id'] || req.query.business_id || (req.body && req.body.business_id);
-    let targetBizId = null;
+    let externalBusinessId = null;
+    let businessSettingsId = null;
+
     if (rawBizId !== undefined && rawBizId !== null && String(rawBizId).trim() !== '') {
       if (!/^\d+$/.test(String(rawBizId).trim())) {
         return res.status(400).json({
@@ -128,21 +131,46 @@ async function authenticate(req, res, next) {
           message: 'business_id must be a positive integer.'
         });
       }
-      targetBizId = parsed;
+      externalBusinessId = parsed;
     } else if (allowedIds.length > 0) {
-      targetBizId = allowedIds[0];
+      externalBusinessId = allowedIds[0];
+    } else if (user.id) {
+      const [ownedRows] = await db.query(
+        'SELECT `id`, `external_business_id` FROM `business_settings` WHERE `user_id` = ? ORDER BY `id` ASC LIMIT 1',
+        [user.id]
+      );
+      if (ownedRows.length > 0) {
+        businessSettingsId = Number(ownedRows[0].id);
+        externalBusinessId = Number(ownedRows[0].external_business_id);
+      }
     }
 
-    // 3. Fail-closed Permission Check: Non-superusers MUST hold explicit ownership of targetBizId
-    if (user.role !== 'superuser' && targetBizId !== null && !allowedIds.includes(targetBizId)) {
-      return res.status(403).json({
-        success: false,
-        error: 'ACCESS_DENIED',
-        message: `Forbidden: You do not have permission to access business #${targetBizId}.`
-      });
+    // 3. Fail-closed Permission Check: Non-superusers MUST hold explicit ownership of externalBusinessId
+    if (user.role !== 'superuser' && externalBusinessId !== null && !allowedIds.includes(externalBusinessId)) {
+      let ownsBusiness = false;
+      if (user.id) {
+        const [rows] = await db.query(
+          'SELECT `id` FROM `business_settings` WHERE `external_business_id` = ? AND `user_id` = ? LIMIT 1',
+          [externalBusinessId, user.id]
+        );
+        if (rows.length > 0) {
+          ownsBusiness = true;
+          businessSettingsId = Number(rows[0].id);
+        }
+      }
+      if (!ownsBusiness) {
+        console.warn('[AUTH 403] ACCESS_DENIED:', { userId: user.id, role: user.role, externalBusinessId, allowedIds });
+        return res.status(403).json({
+          success: false,
+          error: 'ACCESS_DENIED',
+          message: `Forbidden: You do not have permission to access business #${externalBusinessId}.`
+        });
+      }
     }
 
-    req.businessId = targetBizId;
+    req.externalBusinessId = externalBusinessId;
+    req.businessSettingsId = businessSettingsId ?? externalBusinessId;
+    req.businessId = req.businessSettingsId; // Alias for downstream table FKs (business_settings.id)
     next();
   } catch (err) {
     return res.status(err.status || 401).json({
@@ -159,6 +187,7 @@ async function authenticate(req, res, next) {
  */
 function requireBusinessContext(req, res, next) {
   if (!Number.isInteger(req.businessId) || req.businessId <= 0) {
+    console.warn('[AUTH 403] BUSINESS_CONTEXT_REQUIRED:', { businessId: req.businessId, externalBusinessId: req.externalBusinessId, userId: req.user?.id });
     return res.status(403).json({
       success: false,
       error: 'BUSINESS_CONTEXT_REQUIRED',

@@ -22,7 +22,7 @@ router.use(authenticate);
 const handleGetBalance = async (req, res) => {
   try {
     const token = req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await billingService.getBalance(token, req.user, req.businessId);
+    const result = await billingService.getBalance(token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({

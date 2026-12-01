@@ -46,7 +46,7 @@ router.param('id', validateIntParam('id', 'SIP Trunk ID'));
 router.get('/', async (req, res) => {
   try {
     const token = extractToken(req);
-    const trunks = await sipTrunkService.listTrunks(token, req.businessId);
+    const trunks = await sipTrunkService.listTrunks(token, req.externalBusinessId || req.businessId);
     return res.status(200).json(trunks);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -61,7 +61,7 @@ router.get('/', async (req, res) => {
 router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
-    const created = await sipTrunkService.createTrunk(token, req.body, req.user, req.businessId);
+    const created = await sipTrunkService.createTrunk(token, req.body, req.user, req.externalBusinessId || req.businessId);
     return res.status(201).json(created);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -76,7 +76,7 @@ router.post('/', requirePlainObject, async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const token = extractToken(req);
-    const trunk = await sipTrunkService.getTrunk(token, req.params.id, req.businessId);
+    const trunk = await sipTrunkService.getTrunk(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(trunk);
   } catch (err) {
     return res.status(err.status || 404).json({
@@ -91,7 +91,7 @@ router.get('/:id', async (req, res) => {
 router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
-    const updated = await sipTrunkService.updateTrunk(token, req.params.id, req.body, req.user, req.businessId);
+    const updated = await sipTrunkService.updateTrunk(token, req.params.id, req.body, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(updated);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -106,7 +106,7 @@ router.put('/:id', requirePlainObject, async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.deleteTrunk(token, req.params.id, req.user, req.businessId);
+    const result = await sipTrunkService.deleteTrunk(token, req.params.id, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -121,7 +121,7 @@ router.delete('/:id', async (req, res) => {
 router.post('/:id/test', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.testTrunk(token, req.params.id, req.businessId);
+    const result = await sipTrunkService.testTrunk(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -136,7 +136,7 @@ router.post('/:id/test', async (req, res) => {
 router.post('/:id/reload', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.reloadTrunk(token, req.params.id, req.businessId, req.user);
+    const result = await sipTrunkService.reloadTrunk(token, req.params.id, req.externalBusinessId || req.businessId, req.user);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -151,7 +151,7 @@ router.post('/:id/reload', async (req, res) => {
 router.get('/:id/status', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await sipTrunkService.getTrunkStatus(token, req.params.id, req.businessId);
+    const result = await sipTrunkService.getTrunkStatus(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({

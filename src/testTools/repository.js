@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 
 class TestToolsRepository {
   /**
@@ -48,7 +48,7 @@ class TestToolsRepository {
 
   /**
    * Originate test phone call via Main Engine.
-   * Proxies to POST /api/v2/call or POST /api/v3/runtime/calls/originate.
+   * Proxies to POST /call or POST /runtime/calls/originate.
    * 
    * @param {string} token - Authenticated Bearer JWT
    * @param {Object} payload - { phone, flow_id, sip_trunk_id, variables }
@@ -56,7 +56,7 @@ class TestToolsRepository {
    */
   async originateCall(token, payload) {
     try {
-      return await this._requestMainEngine('/api/v2/call', {
+      return await this._requestMainEngine('/call', {
         token,
         method: 'POST',
         body: payload
@@ -66,7 +66,7 @@ class TestToolsRepository {
         throw v2Err;
       }
       // Fallback attempt to v3 runtime originate only when v2 endpoint does not exist (404) or transport offline
-      return await this._requestMainEngine('/api/v3/runtime/calls/originate', {
+      return await this._requestMainEngine('/runtime/calls/originate', {
         token,
         method: 'POST',
         body: payload

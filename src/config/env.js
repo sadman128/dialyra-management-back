@@ -22,6 +22,14 @@ function validateEnv(env = process.env) {
     }
   }
 
+  if (!env.DIALYRA_API_BASE_URL || !String(env.DIALYRA_API_BASE_URL).trim()) {
+    throw new Error('Missing required environment variable: DIALYRA_API_BASE_URL');
+  }
+
+  if (!env.CORS_ORIGINS || !String(env.CORS_ORIGINS).trim()) {
+    throw new Error('Missing required environment variable: CORS_ORIGINS');
+  }
+
   if (isProd) {
     const required = ['DB_HOST', 'DB_NAME', 'DB_USER'];
     for (const key of required) {
@@ -41,4 +49,6 @@ function validateEnv(env = process.env) {
   }
 }
 
-module.exports = { validateEnv };
+const MAIN_ENGINE_URL = process.env.DIALYRA_API_BASE_URL || '';
+
+module.exports = { validateEnv, MAIN_ENGINE_URL };

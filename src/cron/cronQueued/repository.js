@@ -33,7 +33,7 @@ class CronQueuedRepository {
         bs.default_flow_id
       FROM \`call_queue\` cq
       INNER JOIN \`orders\` o ON cq.order_id = o.id
-      INNER JOIN \`business_settings\` bs ON cq.business_id = bs.business_id
+      INNER JOIN \`business_settings\` bs ON cq.business_id = bs.id
       WHERE cq.status = 'queued'
         AND cq.next_attempt_at <= NOW()
         AND bs.call_enabled = 1
@@ -57,7 +57,7 @@ class CronQueuedRepository {
 
       // 1. Lock business row to serialize store concurrency checks
       const [bsRows] = await conn.query(
-        'SELECT concurrent_calls FROM `business_settings` WHERE `business_id` = ? AND `call_enabled` = 1 FOR UPDATE',
+        'SELECT concurrent_calls FROM `business_settings` WHERE `id` = ? AND `call_enabled` = 1 FOR UPDATE',
         [businessId]
       );
       if (bsRows.length === 0) {

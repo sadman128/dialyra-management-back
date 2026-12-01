@@ -17,7 +17,7 @@ const db = require('../config/database');
 const logService = require('../log/service');
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 const DEFAULT_REVOCATION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REVOKED_TOKENS = 50000;
 const revokedTokens = new Map();
@@ -49,7 +49,7 @@ class AuthService {
   }
 
   _getMainEngineUrl() {
-    return process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || MAIN_ENGINE_URL;
+    return MAIN_ENGINE_URL;
   }
 
   revokeToken(token) {
@@ -141,7 +141,7 @@ class AuthService {
 
     try {
       // 1. Authenticate against Main Engine v3 / v2
-      mainEngineAuth = await this._requestMainEngine('/api/v3/auth/login', {
+      mainEngineAuth = await this._requestMainEngine('/auth/login', {
         method: 'POST',
         body: { email: normalizedEmail, password }
       });
@@ -181,8 +181,12 @@ class AuthService {
     // 2. Fetch all businesses associated with this vendor (Multi-Business context)
     const businesses = await this.fetchVendorBusinesses(user.id, accessToken, mainEngineAuth.business);
 
-    // 3. Ensure local business_settings exist for each business
-    await this.ensureLocalBusinessSettings(businesses);
+    // 3. Ensure local business_settings exist for each business in the background
+    setImmediate(() => {
+      this.ensureLocalBusinessSettings(businesses, user?.id || null).catch((err) => {
+        console.error('[AUTH] Background business_settings sync error:', err.message);
+      });
+    });
 
     await logService.logSuccess(`Vendor logged in: ${normalizedEmail} (User #${user.id}) with access to ${businesses.length} store(s).`, {
       context: { user_id: user.id, email: normalizedEmail, business_count: businesses.length }
@@ -219,7 +223,7 @@ class AuthService {
     }
 
     try {
-      const result = await this._requestMainEngine('/api/v2/auth/refresh', {
+      const result = await this._requestMainEngine('/auth/refresh', {
         method: 'POST',
         body: { refresh_token: refreshToken.trim() }
       });
@@ -259,7 +263,7 @@ class AuthService {
    */
   async fetchVendorBusinesses(userId, token, fallbackBusiness) {
     try {
-      const res = await this._requestMainEngine(`/api/v3/businesses?user_id=${encodeURIComponent(userId)}`, {
+      const res = await this._requestMainEngine(`/businesses?user_id=${encodeURIComponent(userId)}`, {
         token
       });
 
@@ -302,20 +306,25 @@ class AuthService {
    * 
    * @param {Array<Object>} businesses
    */
-  async ensureLocalBusinessSettings(businesses) {
+  async ensureLocalBusinessSettings(businesses, userId = null) {
     for (const b of businesses) {
       try {
-        const [existing] = await db.query('SELECT business_id FROM business_settings WHERE business_id = ? LIMIT 1', [b.id]);
+        const [existing] = await db.query('SELECT id FROM business_settings WHERE external_business_id = ? LIMIT 1', [b.id]);
         if (existing.length === 0) {
-          const secretCode = `slug_${crypto.randomBytes(8).toString('hex')}`;
+          let secretCode;
+          for (let attempts = 0; attempts < 5; attempts++) {
+            secretCode = crypto.randomBytes(4).toString('hex');
+            const [dup] = await db.query('SELECT id FROM business_settings WHERE business_code = ? LIMIT 1', [secretCode]);
+            if (dup.length === 0) break;
+          }
           await db.query(`
             INSERT INTO business_settings (
-              business_id, business_code, domain, default_country_code, default_flow_id, call_enabled
-            ) VALUES (?, ?, ?, '+880', 101, 1)
-          `, [b.id, secretCode, b.domain || `${b.slug}.com`]);
+              external_business_id, user_id, business_code, domain, default_country_code, default_flow_id, call_enabled
+            ) VALUES (?, ?, ?, ?, '+880', 0, 1)
+          `, [b.id, userId, secretCode, b.domain || `${b.slug}.com`]);
         }
       } catch (err) {
-        console.error(`[AUTH] Failed to sync local business_settings for business #${b.id}:`, err.message);
+        console.error(`[AUTH] Failed to sync local business_settings for external_business_id #${b.id}:`, err.message);
       }
     }
   }
@@ -329,7 +338,7 @@ class AuthService {
     if (token) {
       this.revokeToken(token);
       try {
-        await this._requestMainEngine('/api/v3/auth/logout', { method: 'POST', token });
+        await this._requestMainEngine('/auth/logout', { method: 'POST', token });
       } catch (_) {
         // Local denylist still invalidates token immediately even if upstream endpoint differs
       }
@@ -385,7 +394,8 @@ class AuthService {
 
     // Attempt token verification against Main Engine if online
     try {
-      const user = await this._requestMainEngine('/api/v3/auth/me', { token });
+      const res = await this._requestMainEngine('/auth/me', { token });
+      const user = res && res.user && typeof res.user === 'object' ? res.user : res;
       return user;
     } catch (err) {
       if (err.status) {

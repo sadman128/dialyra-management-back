@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 const MAIN_ENGINE_TOKEN = process.env.MAIN_ENGINE_ACCESS_TOKEN || process.env.DIALYRA_ACCESS_TOKEN || '';
 
 class AgentsRepository {
@@ -52,26 +52,26 @@ class AgentsRepository {
 
   /**
    * Fetch all agents for a business.
-   * Proxies to GET /api/v2/agents?business_id=...
+   * Proxies to GET /agents?business_id=...
    */
   async fetchAgents(businessId, token) {
-    return this._request(`/api/v2/agents?business_id=${businessId}`, { token });
+    return this._request(`/agents?business_id=${businessId}`, { token });
   }
 
   /**
    * Fetch single agent by ID.
-   * Proxies to GET /api/v2/agents/:id.
+   * Proxies to GET /agents/:id.
    */
   async fetchAgentById(agentId, token) {
-    return this._request(`/api/v2/agents/${agentId}`, { token });
+    return this._request(`/agents/${agentId}`, { token });
   }
 
   /**
    * Create an agent in Main Engine.
-   * Proxies to POST /api/v2/agents.
+   * Proxies to POST /agents.
    */
   async createAgent(body, token) {
-    return this._request('/api/v2/agents', {
+    return this._request('/agents', {
       method: 'POST',
       body,
       token
@@ -80,10 +80,10 @@ class AgentsRepository {
 
   /**
    * Update an agent in Main Engine.
-   * Proxies to PUT /api/v2/agents/:id.
+   * Proxies to PUT /agents/:id.
    */
   async updateAgent(agentId, body, token) {
-    return this._request(`/api/v2/agents/${agentId}`, {
+    return this._request(`/agents/${agentId}`, {
       method: 'PUT',
       body,
       token
@@ -92,10 +92,10 @@ class AgentsRepository {
 
   /**
    * Delete an agent in Main Engine.
-   * Proxies to DELETE /api/v2/agents/:id.
+   * Proxies to DELETE /agents/:id.
    */
   async deleteAgent(agentId, token) {
-    return this._request(`/api/v2/agents/${agentId}`, {
+    return this._request(`/agents/${agentId}`, {
       method: 'DELETE',
       token
     });
@@ -103,10 +103,10 @@ class AgentsRepository {
 
   /**
    * Set agent availability status in Main Engine.
-   * Proxies to POST /api/v2/agents/:id/availability.
+   * Proxies to POST /agents/:id/availability.
    */
   async setAvailability(agentId, body, token) {
-    return this._request(`/api/v2/agents/${agentId}/availability`, {
+    return this._request(`/agents/${agentId}/availability`, {
       method: 'POST',
       body,
       token

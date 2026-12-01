@@ -24,7 +24,7 @@ const extractToken = (req) => req.token || req.headers['authorization']?.replace
 router.get('/', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.listWebhooks(token, req.businessId);
+    const result = await webhookService.listWebhooks(token, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -39,7 +39,7 @@ router.get('/', async (req, res) => {
 router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.createWebhook(token, req.body, req.user, req.businessId);
+    const result = await webhookService.createWebhook(token, req.body, req.user, req.externalBusinessId || req.businessId);
     return res.status(201).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -54,7 +54,7 @@ router.post('/', requirePlainObject, async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.getWebhook(token, req.params.id, req.businessId);
+    const result = await webhookService.getWebhook(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 404).json({
@@ -69,7 +69,7 @@ router.get('/:id', async (req, res) => {
 router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.updateWebhook(token, req.params.id, req.body, req.user, req.businessId);
+    const result = await webhookService.updateWebhook(token, req.params.id, req.body, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -84,7 +84,7 @@ router.put('/:id', requirePlainObject, async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.deleteWebhook(token, req.params.id, req.businessId);
+    const result = await webhookService.deleteWebhook(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -99,7 +99,7 @@ router.delete('/:id', async (req, res) => {
 router.post('/:id/pause', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.pauseWebhook(token, req.params.id, req.businessId);
+    const result = await webhookService.pauseWebhook(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -114,7 +114,7 @@ router.post('/:id/pause', async (req, res) => {
 router.post('/:id/resume', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.resumeWebhook(token, req.params.id, req.businessId);
+    const result = await webhookService.resumeWebhook(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -129,7 +129,7 @@ router.post('/:id/resume', async (req, res) => {
 router.post('/:id/test', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.testWebhook(token, req.params.id, req.businessId);
+    const result = await webhookService.testWebhook(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(202).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -144,7 +144,7 @@ router.post('/:id/test', async (req, res) => {
 router.get('/:id/deliveries', async (req, res) => {
   try {
     const token = extractToken(req);
-    const result = await webhookService.getDeliveries(token, req.params.id, req.businessId);
+    const result = await webhookService.getDeliveries(token, req.params.id, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 500).json({

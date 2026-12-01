@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 
 class BillingRepository {
   /**
@@ -48,13 +48,13 @@ class BillingRepository {
 
   /**
    * Fetch merchant's own wallet credits from Main Engine.
-   * Proxies to GET /api/v2/billing/me/credits.
+   * Proxies to GET /billing/me/credits.
    * 
    * @param {string} token - Authenticated Bearer JWT
    * @returns {Promise<Object>}
    */
   async fetchMyCredits(token) {
-    return this._requestMainEngine('/api/v2/billing/me/credits', { token });
+    return this._requestMainEngine('/billing/me/credits', { token });
   }
 }
 

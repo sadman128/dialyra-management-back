@@ -46,15 +46,16 @@ async function handleInboundWebhook(req, res) {
     const [rows] = await db.query(`
       SELECT 
         bs.*,
+        bs.id AS business_id,
         bh.name AS schedule_name,
         bh.start_time AS calling_hours_start,
         bh.end_time AS calling_hours_end,
         GROUP_CONCAT(bhd.day_of_week ORDER BY FIELD(bhd.day_of_week, 'Sat','Sun','Mon','Tue','Wed','Thu','Fri')) AS active_calling_days
       FROM \`business_settings\` bs
-      LEFT JOIN \`business_hours\` bh ON bs.business_id = bh.business_id AND bh.is_active = 1
+      LEFT JOIN \`business_hours\` bh ON bs.id = bh.business_id AND bh.is_active = 1
       LEFT JOIN \`business_hour_days\` bhd ON bh.id = bhd.business_hour_id
       WHERE bs.business_code = ?
-      GROUP BY bs.business_id, bh.id
+      GROUP BY bs.id, bh.id
       LIMIT 1
     `, [business_code]);
 

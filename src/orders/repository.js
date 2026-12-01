@@ -274,7 +274,7 @@ class OrderRepository {
         bs.max_retry
       FROM \`call_queue\` cq
       LEFT JOIN \`orders\` o ON cq.order_id = o.id
-      LEFT JOIN \`business_settings\` bs ON cq.business_id = bs.business_id
+      LEFT JOIN \`business_settings\` bs ON cq.business_id = bs.id
       WHERE cq.\`business_id\` = ?
       ORDER BY cq.\`updated_at\` DESC, cq.\`id\` DESC
     `, [businessId]);
@@ -554,7 +554,7 @@ class OrderRepository {
    */
   async getBusinessSettings(businessId) {
     const [rows] = await db.query(
-      'SELECT auto_retry, retry_delay_mins, max_retry, callback_url, callback_secret FROM `business_settings` WHERE `business_id` = ? LIMIT 1',
+      'SELECT auto_retry, retry_delay_mins, max_retry, callback_url, callback_secret FROM `business_settings` WHERE `id` = ? LIMIT 1',
       [businessId]
     );
     return rows.length > 0 ? rows[0] : null;

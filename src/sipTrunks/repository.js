@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 
 class SipTrunkRepository {
   /**
@@ -48,27 +48,27 @@ class SipTrunkRepository {
 
   /**
    * Fetch all SIP trunks from Main Engine.
-   * Proxies to GET /api/v3/sip-trunks.
+   * Proxies to GET /sip-trunks.
    */
   async fetchTrunks(token, businessId = null) {
     const qs = businessId ? `?business_id=${encodeURIComponent(businessId)}` : '';
-    return this._requestMainEngine(`/api/v3/sip-trunks${qs}`, { token });
+    return this._requestMainEngine(`/sip-trunks${qs}`, { token });
   }
 
   /**
    * Fetch single SIP trunk details.
-   * Proxies to GET /api/v3/sip-trunks/:id.
+   * Proxies to GET /sip-trunks/:id.
    */
   async fetchTrunkById(token, trunkId) {
-    return this._requestMainEngine(`/api/v3/sip-trunks/${trunkId}`, { token });
+    return this._requestMainEngine(`/sip-trunks/${trunkId}`, { token });
   }
 
   /**
    * Create a new SIP trunk in Main Engine.
-   * Proxies to POST /api/v3/sip-trunks.
+   * Proxies to POST /sip-trunks.
    */
   async createTrunk(token, payload) {
-    return this._requestMainEngine('/api/v3/sip-trunks', {
+    return this._requestMainEngine('/sip-trunks', {
       token,
       method: 'POST',
       body: payload
@@ -77,10 +77,10 @@ class SipTrunkRepository {
 
   /**
    * Update an existing SIP trunk.
-   * Proxies to PUT /api/v3/sip-trunks/:id.
+   * Proxies to PUT /sip-trunks/:id.
    */
   async updateTrunk(token, trunkId, payload) {
-    return this._requestMainEngine(`/api/v3/sip-trunks/${trunkId}`, {
+    return this._requestMainEngine(`/sip-trunks/${trunkId}`, {
       token,
       method: 'PUT',
       body: payload
@@ -89,10 +89,10 @@ class SipTrunkRepository {
 
   /**
    * Delete a SIP trunk.
-   * Proxies to DELETE /api/v3/sip-trunks/:id.
+   * Proxies to DELETE /sip-trunks/:id.
    */
   async deleteTrunk(token, trunkId) {
-    return this._requestMainEngine(`/api/v3/sip-trunks/${trunkId}`, {
+    return this._requestMainEngine(`/sip-trunks/${trunkId}`, {
       token,
       method: 'DELETE'
     });
@@ -100,10 +100,10 @@ class SipTrunkRepository {
 
   /**
    * Test connectivity of a SIP trunk via PJSIP OPTIONS ping.
-   * Proxies to POST /api/v3/sip-trunks/:id/test.
+   * Proxies to POST /sip-trunks/:id/test.
    */
   async testTrunk(token, trunkId) {
-    return this._requestMainEngine(`/api/v3/sip-trunks/${trunkId}/test`, {
+    return this._requestMainEngine(`/sip-trunks/${trunkId}/test`, {
       token,
       method: 'POST'
     });
@@ -111,10 +111,10 @@ class SipTrunkRepository {
 
   /**
    * Trigger PJSIP reload for a SIP trunk.
-   * Proxies to POST /api/v3/sip-trunks/:id/reload.
+   * Proxies to POST /sip-trunks/:id/reload.
    */
   async reloadTrunk(token, trunkId) {
-    return this._requestMainEngine(`/api/v3/sip-trunks/${trunkId}/reload`, {
+    return this._requestMainEngine(`/sip-trunks/${trunkId}/reload`, {
       token,
       method: 'POST'
     });
@@ -122,18 +122,18 @@ class SipTrunkRepository {
 
   /**
    * Fetch runtime status of a SIP trunk.
-   * Proxies to GET /api/v3/sip-trunks/:id/status.
+   * Proxies to GET /sip-trunks/:id/status.
    */
   async fetchTrunkStatus(token, trunkId) {
-    return this._requestMainEngine(`/api/v3/sip-trunks/${trunkId}/status`, { token });
+    return this._requestMainEngine(`/sip-trunks/${trunkId}/status`, { token });
   }
 
   /**
    * Fetch realtime AMI health for all trunks.
-   * Proxies to GET /api/v3/sip-trunks/realtime/health.
+   * Proxies to GET /sip-trunks/realtime/health.
    */
   async fetchRealtimeHealth(token) {
-    return this._requestMainEngine('/api/v3/sip-trunks/realtime/health', { token });
+    return this._requestMainEngine('/sip-trunks/realtime/health', { token });
   }
 }
 

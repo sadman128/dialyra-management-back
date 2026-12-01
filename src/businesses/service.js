@@ -12,17 +12,30 @@ class BusinessesService {
     const items = Array.isArray(res) ? res : (res.items || res.data || []);
     const flowService = require('../flows/service');
 
+    const [bsRows] = await db.query('SELECT `external_business_id`, `domain`, `call_enabled`, `timezone` FROM `business_settings`');
+    const bsMap = new Map(bsRows.map((r) => [Number(r.external_business_id), r]));
+
     const enriched = await Promise.all(items.map(async (b) => {
+      const localBs = bsMap.get(Number(b.id));
       try {
         const flows = await flowService.listFlows(b.id);
-        const def = flows.find((f) => f.isDefault || f.is_default) || flows[0] || null;
+        const publishedFlows = flows.filter((f) => f.status === 'published');
+        const def = publishedFlows.find((f) => f.isDefault || f.is_default) || publishedFlows[0] || null;
         return {
           ...b,
-          flow_count: flows.length,
+          domain: b.domain || localBs?.domain || undefined,
+          timezone: localBs?.timezone || b.timezone,
+          call_enabled: localBs ? Boolean(localBs.call_enabled) : undefined,
+          flow_count: publishedFlows.length,
           default_flow_name: def ? def.name : undefined
         };
       } catch (_) {
-        return b;
+        return {
+          ...b,
+          domain: b.domain || localBs?.domain || undefined,
+          timezone: localBs?.timezone || b.timezone,
+          call_enabled: localBs ? Boolean(localBs.call_enabled) : undefined
+        };
       }
     }));
 
@@ -55,22 +68,30 @@ class BusinessesService {
       'allow_global_sip_fallback', 'sip_login_prefix', 'status'
     ]);
 
+    const cleanName = String(payload.name).trim();
+    const generatedSlug = cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'store';
+    const slug = `${generatedSlug}-${Date.now().toString(36).slice(-4)}`;
+
     const created = await businessesRepository.createBusiness(token, {
       ...cleanPayload,
-      name: String(payload.name).trim(),
+      name: cleanName,
+      slug,
       owner_user_id: user.id,
       email: (typeof cleanPayload.email === 'string' && cleanPayload.email.trim()) ? cleanPayload.email.trim() : user.email
     });
 
-    // Ensure local business_settings row exists in dialyra_management
+    // Ensure local business_settings row exists in dialyra_management with owner user_id
     await authService.ensureLocalBusinessSettings([
       {
         id: created.id,
         name: created.name,
-        slug: created.slug,
-        domain: cleanPayload.domain || created.domain || `${created.slug}.com`
+        slug: created.slug || slug,
+        domain: cleanPayload.domain || created.domain || `${created.slug || slug}.com`
       }
-    ]);
+    ], user.id);
 
     // Sync timezone/phone/platform if provided at creation
     if (cleanPayload.timezone || cleanPayload.phone) {
@@ -80,7 +101,7 @@ class BusinessesService {
       if (cleanPayload.phone) { fields.push('phone = ?'); vals.push(cleanPayload.phone); }
       if (fields.length > 0) {
         vals.push(created.id);
-        await db.query(`UPDATE \`business_settings\` SET ${fields.join(', ')} WHERE \`business_id\` = ?`, vals).catch(() => {});
+        await db.query(`UPDATE \`business_settings\` SET ${fields.join(', ')} WHERE \`external_business_id\` = ?`, vals).catch(() => {});
       }
     }
 
@@ -120,7 +141,7 @@ class BusinessesService {
       }
       if (fields.length > 0) {
         vals.push(id);
-        await db.query(`UPDATE \`business_settings\` SET ${fields.join(', ')} WHERE \`business_id\` = ?`, vals);
+        await db.query(`UPDATE \`business_settings\` SET ${fields.join(', ')} WHERE \`external_business_id\` = ?`, vals);
       }
     }
 
@@ -136,14 +157,15 @@ class BusinessesService {
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
-      await conn.query('DELETE FROM `call_queue` WHERE `business_id` = ?', [bizId]);
-      await conn.query('DELETE FROM `call_history` WHERE `business_id` = ?', [bizId]);
-      await conn.query('DELETE `oi` FROM `order_items` oi INNER JOIN `orders` o ON oi.order_id = o.id WHERE o.`business_id` = ?', [bizId]);
-      await conn.query('DELETE FROM `orders` WHERE `business_id` = ?', [bizId]);
-      await conn.query('DELETE FROM `product_flow_list` WHERE `business_id` = ?', [bizId]);
-      await conn.query('DELETE FROM `products` WHERE `business_id` = ?', [bizId]);
-      await conn.query('DELETE FROM `log` WHERE `business_id` = ?', [bizId]);
-      await conn.query('DELETE FROM `business_settings` WHERE `business_id` = ?', [bizId]);
+      const [bsRows] = await conn.query('SELECT `id` FROM `business_settings` WHERE `external_business_id` = ? LIMIT 1', [bizId]);
+      const localBizId = bsRows.length > 0 ? Number(bsRows[0].id) : bizId;
+      await conn.query('DELETE FROM `call_queue` WHERE `business_id` = ?', [localBizId]);
+      await conn.query('DELETE FROM `call_history` WHERE `business_id` = ?', [localBizId]);
+      await conn.query('DELETE `oi` FROM `order_items` oi INNER JOIN `orders` o ON oi.order_id = o.id WHERE o.`business_id` = ?', [localBizId]);
+      await conn.query('DELETE FROM `orders` WHERE `business_id` = ?', [localBizId]);
+      await conn.query('DELETE FROM `product_flow_list` WHERE `business_id` = ?', [localBizId]);
+      await conn.query('DELETE FROM `products` WHERE `business_id` = ?', [localBizId]);
+      await conn.query('DELETE FROM `log` WHERE `business_id` = ?', [localBizId]);
       await conn.commit();
     } catch (txErr) {
       await conn.rollback().catch(() => {});

@@ -18,7 +18,7 @@ router.param('id', validateIntParam('id', 'Agent ID'));
 router.get('/', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const data = await agentsService.listAgents(req.businessId, token);
+    const data = await agentsService.listAgents(req.externalBusinessId || req.businessId, token);
     return res.status(200).json(data);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -33,7 +33,7 @@ router.get('/', async (req, res) => {
 router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const created = await agentsService.createAgent(req.businessId, req.body, token, req.user);
+    const created = await agentsService.createAgent(req.externalBusinessId || req.businessId, req.body, token, req.user);
     return res.status(201).json(created);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -48,7 +48,7 @@ router.post('/', requirePlainObject, async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const agent = await agentsService.getAgent(req.params.id, token, req.businessId);
+    const agent = await agentsService.getAgent(req.params.id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(agent);
   } catch (err) {
     return res.status(err.status || 404).json({
@@ -63,7 +63,7 @@ router.get('/:id', async (req, res) => {
 router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const updated = await agentsService.updateAgent(req.params.id, req.body, token, req.user, req.businessId);
+    const updated = await agentsService.updateAgent(req.params.id, req.body, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(updated);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -78,7 +78,7 @@ router.put('/:id', requirePlainObject, async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await agentsService.deleteAgent(req.params.id, token, req.user, req.businessId);
+    const result = await agentsService.deleteAgent(req.params.id, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -95,7 +95,7 @@ router.post('/:id/availability', requirePlainObject, async (req, res) => {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const { availability_status, status, reason } = req.body;
     const targetStatus = availability_status || status;
-    const result = await agentsService.setAvailability(req.params.id, targetStatus, reason, token, req.businessId);
+    const result = await agentsService.setAvailability(req.params.id, targetStatus, reason, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

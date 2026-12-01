@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 const MAIN_ENGINE_TOKEN = process.env.MAIN_ENGINE_ACCESS_TOKEN || process.env.DIALYRA_ACCESS_TOKEN || '';
 
 class DepartmentsRepository {
@@ -53,26 +53,26 @@ class DepartmentsRepository {
 
   /**
    * Fetch all departments for business.
-   * Proxies to GET /api/v2/departments?business_id=...
+   * Proxies to GET /departments?business_id=...
    */
   async fetchDepartments(businessId, token) {
-    return this._request(`/api/v2/departments?business_id=${businessId}`, { token });
+    return this._request(`/departments?business_id=${businessId}`, { token });
   }
 
   /**
    * Fetch single department by ID.
-   * Proxies to GET /api/v2/departments/:id.
+   * Proxies to GET /departments/:id.
    */
   async fetchDepartmentById(departmentId, token) {
-    return this._request(`/api/v2/departments/${departmentId}`, { token });
+    return this._request(`/departments/${departmentId}`, { token });
   }
 
   /**
    * Create department in Main Engine.
-   * Proxies to POST /api/v2/departments.
+   * Proxies to POST /departments.
    */
   async createDepartment(body, token) {
-    return this._request('/api/v2/departments', {
+    return this._request('/departments', {
       method: 'POST',
       body,
       token
@@ -81,10 +81,10 @@ class DepartmentsRepository {
 
   /**
    * Update department in Main Engine.
-   * Proxies to PUT /api/v2/departments/:id.
+   * Proxies to PUT /departments/:id.
    */
   async updateDepartment(departmentId, body, token) {
-    return this._request(`/api/v2/departments/${departmentId}`, {
+    return this._request(`/departments/${departmentId}`, {
       method: 'PUT',
       body,
       token
@@ -93,10 +93,10 @@ class DepartmentsRepository {
 
   /**
    * Delete department in Main Engine.
-   * Proxies to DELETE /api/v2/departments/:id.
+   * Proxies to DELETE /departments/:id.
    */
   async deleteDepartment(departmentId, token) {
-    return this._request(`/api/v2/departments/${departmentId}`, {
+    return this._request(`/departments/${departmentId}`, {
       method: 'DELETE',
       token
     });
@@ -104,18 +104,18 @@ class DepartmentsRepository {
 
   /**
    * List agents mapped to a department.
-   * Proxies to GET /api/v2/departments/:id/agents.
+   * Proxies to GET /departments/:id/agents.
    */
   async fetchDepartmentAgents(departmentId, token) {
-    return this._request(`/api/v2/departments/${departmentId}/agents`, { token });
+    return this._request(`/departments/${departmentId}/agents`, { token });
   }
 
   /**
    * Assign agent to department.
-   * Proxies to POST /api/v2/departments/:id/agents.
+   * Proxies to POST /departments/:id/agents.
    */
   async addAgentToDepartment(departmentId, body, token) {
-    return this._request(`/api/v2/departments/${departmentId}/agents`, {
+    return this._request(`/departments/${departmentId}/agents`, {
       method: 'POST',
       body,
       token
@@ -124,10 +124,10 @@ class DepartmentsRepository {
 
   /**
    * Remove agent from department.
-   * Proxies to DELETE /api/v2/departments/:id/agents/:agentId.
+   * Proxies to DELETE /departments/:id/agents/:agentId.
    */
   async removeAgentFromDepartment(departmentId, agentId, token) {
-    return this._request(`/api/v2/departments/${departmentId}/agents/${agentId}`, {
+    return this._request(`/departments/${departmentId}/agents/${agentId}`, {
       method: 'DELETE',
       token
     });

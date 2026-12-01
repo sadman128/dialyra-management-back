@@ -107,7 +107,7 @@ class ProductRepository {
    */
   async getDefaultFlowId(businessId) {
     const [rows] = await db.query(`
-      SELECT default_flow_id FROM \`business_settings\` WHERE \`business_id\` = ? LIMIT 1
+      SELECT default_flow_id FROM \`business_settings\` WHERE \`id\` = ? LIMIT 1
     `, [businessId]);
 
     return rows && rows.length > 0 && rows[0].default_flow_id ? Number(rows[0].default_flow_id) : 101;
@@ -135,7 +135,7 @@ class ProductRepository {
         COALESCE(pfl.flow_id, bs.default_flow_id) AS flow_id
       FROM \`products\` p
       LEFT JOIN \`product_flow_list\` pfl ON p.id = pfl.product_id
-      LEFT JOIN \`business_settings\` bs ON bs.business_id = p.business_id
+      LEFT JOIN \`business_settings\` bs ON bs.id = p.business_id
       WHERE p.business_id = ?
       ORDER BY p.id DESC
     `, [businessId]);
@@ -161,7 +161,7 @@ class ProductRepository {
         COALESCE(pfl.flow_id, bs.default_flow_id) AS flow_id
       FROM \`products\` p
       LEFT JOIN \`product_flow_list\` pfl ON p.id = pfl.product_id
-      LEFT JOIN \`business_settings\` bs ON bs.business_id = p.business_id
+      LEFT JOIN \`business_settings\` bs ON bs.id = p.business_id
       WHERE p.business_id = ? AND p.id = ?
       LIMIT 1
     `, [businessId, id]);
@@ -183,7 +183,7 @@ class ProductRepository {
       let targetFlowId = flow_id ? Number(flow_id) : null;
       if (!targetFlowId) {
         const [bsRows] = await conn.query(`
-          SELECT default_flow_id FROM \`business_settings\` WHERE \`business_id\` = ? LIMIT 1
+          SELECT default_flow_id FROM \`business_settings\` WHERE \`id\` = ? LIMIT 1
         `, [business_id]);
         targetFlowId = bsRows && bsRows.length > 0 && bsRows[0].default_flow_id ? Number(bsRows[0].default_flow_id) : 101;
       }
@@ -313,7 +313,7 @@ class ProductRepository {
 
       // Ensure default flow ID is available inside transaction
       const [bsRows] = await conn.query(
-        'SELECT default_flow_id FROM `business_settings` WHERE `business_id` = ? LIMIT 1',
+        'SELECT default_flow_id FROM `business_settings` WHERE `id` = ? LIMIT 1',
         [businessId]
       );
       const defaultFlowId = bsRows && bsRows.length > 0 && bsRows[0].default_flow_id ? Number(bsRows[0].default_flow_id) : 101;

@@ -19,7 +19,7 @@ router.param('agent_id', validateIntParam('agent_id', 'Agent ID'));
 router.get('/', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const data = await departmentsService.listDepartments(req.businessId, token);
+    const data = await departmentsService.listDepartments(req.externalBusinessId || req.businessId, token);
     return res.status(200).json(data);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -34,7 +34,7 @@ router.get('/', async (req, res) => {
 router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const created = await departmentsService.createDepartment(req.businessId, req.body, token, req.user);
+    const created = await departmentsService.createDepartment(req.externalBusinessId || req.businessId, req.body, token, req.user);
     return res.status(201).json(created);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -49,7 +49,7 @@ router.post('/', requirePlainObject, async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const dept = await departmentsService.getDepartment(req.params.id, token, req.businessId);
+    const dept = await departmentsService.getDepartment(req.params.id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(dept);
   } catch (err) {
     return res.status(err.status || 404).json({
@@ -64,7 +64,7 @@ router.get('/:id', async (req, res) => {
 router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const updated = await departmentsService.updateDepartment(req.params.id, req.body, token, req.user, req.businessId);
+    const updated = await departmentsService.updateDepartment(req.params.id, req.body, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(updated);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -79,7 +79,7 @@ router.put('/:id', requirePlainObject, async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await departmentsService.deleteDepartment(req.params.id, token, req.user, req.businessId);
+    const result = await departmentsService.deleteDepartment(req.params.id, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -94,7 +94,7 @@ router.delete('/:id', async (req, res) => {
 router.get('/:id/agents', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const agents = await departmentsService.listDepartmentAgents(req.params.id, token, req.businessId);
+    const agents = await departmentsService.listDepartmentAgents(req.params.id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(agents);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -109,7 +109,7 @@ router.get('/:id/agents', async (req, res) => {
 router.post('/:id/agents', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await departmentsService.addAgentToDepartment(req.params.id, req.body, token, req.businessId);
+    const result = await departmentsService.addAgentToDepartment(req.params.id, req.body, token, req.externalBusinessId || req.businessId);
     return res.status(201).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -124,7 +124,7 @@ router.post('/:id/agents', requirePlainObject, async (req, res) => {
 router.delete('/:id/agents/:agent_id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await departmentsService.removeAgentFromDepartment(req.params.id, req.params.agent_id, token, req.businessId);
+    const result = await departmentsService.removeAgentFromDepartment(req.params.id, req.params.agent_id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

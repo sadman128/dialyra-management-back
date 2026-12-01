@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 const MAIN_ENGINE_TOKEN = process.env.MAIN_ENGINE_ACCESS_TOKEN || process.env.DIALYRA_ACCESS_TOKEN || '';
 
 class ExtensionsRepository {
@@ -52,26 +52,26 @@ class ExtensionsRepository {
 
   /**
    * Fetch all SIP extensions for business.
-   * Proxies to GET /api/v2/agents/extensions?business_id=...
+   * Proxies to GET /agents/extensions?business_id=...
    */
   async fetchExtensions(businessId, token) {
-    return this._request(`/api/v2/agents/extensions?business_id=${businessId}`, { token });
+    return this._request(`/agents/extensions?business_id=${businessId}`, { token });
   }
 
   /**
    * Fetch single extension by ID.
-   * Proxies to GET /api/v2/agents/extensions/:id.
+   * Proxies to GET /agents/extensions/:id.
    */
   async fetchExtensionById(id, token) {
-    return this._request(`/api/v2/agents/extensions/${id}`, { token });
+    return this._request(`/agents/extensions/${id}`, { token });
   }
 
   /**
    * Provision a new SIP extension in Main Engine.
-   * Proxies to POST /api/v2/agents/extensions.
+   * Proxies to POST /agents/extensions.
    */
   async createExtension(body, token) {
-    return this._request('/api/v2/agents/extensions', {
+    return this._request('/agents/extensions', {
       method: 'POST',
       body,
       token
@@ -80,10 +80,10 @@ class ExtensionsRepository {
 
   /**
    * Update SIP extension in Main Engine.
-   * Proxies to PUT /api/v2/agents/extensions/:id.
+   * Proxies to PUT /agents/extensions/:id.
    */
   async updateExtension(id, body, token) {
-    return this._request(`/api/v2/agents/extensions/${id}`, {
+    return this._request(`/agents/extensions/${id}`, {
       method: 'PUT',
       body,
       token
@@ -92,10 +92,10 @@ class ExtensionsRepository {
 
   /**
    * Delete SIP extension from Asterisk / Main Engine.
-   * Proxies to DELETE /api/v2/agents/extensions/:id.
+   * Proxies to DELETE /agents/extensions/:id.
    */
   async deleteExtension(id, token) {
-    return this._request(`/api/v2/agents/extensions/${id}`, {
+    return this._request(`/agents/extensions/${id}`, {
       method: 'DELETE',
       token
     });
@@ -103,10 +103,10 @@ class ExtensionsRepository {
 
   /**
    * Bind SIP extension to an Agent.
-   * Proxies to POST /api/v2/agents/extensions/:id/bind.
+   * Proxies to POST /agents/extensions/:id/bind.
    */
   async bindExtensionToAgent(id, agentId, token) {
-    return this._request(`/api/v2/agents/extensions/${id}/bind`, {
+    return this._request(`/agents/extensions/${id}/bind`, {
       method: 'POST',
       body: { agent_id: Number(agentId) },
       token

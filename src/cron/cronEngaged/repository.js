@@ -34,7 +34,7 @@ class CronEngagedRepository {
         bs.max_retry
       FROM \`call_queue\` cq
       INNER JOIN \`orders\` o ON cq.order_id = o.id
-      INNER JOIN \`business_settings\` bs ON cq.business_id = bs.business_id
+      INNER JOIN \`business_settings\` bs ON cq.business_id = bs.id
       WHERE cq.status = 'engaged'
       ORDER BY cq.db_time ASC, cq.id ASC
     `);

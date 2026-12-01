@@ -30,7 +30,7 @@ router.get('/:id/stream', async (req, res) => {
       return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Audio ID must be a positive integer.' });
     }
     const token = req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const streamRes = await audioService.getAudioStream(id, token, req.businessId, req.headers.range);
+    const streamRes = await audioService.getAudioStream(id, token, req.externalBusinessId || req.businessId, req.headers.range);
 
     if (streamRes && streamRes.ok && streamRes.body) {
       const contentType = streamRes.headers.get('content-type') || 'audio/wav';
@@ -92,7 +92,7 @@ router.get('/:id/stream', async (req, res) => {
 router.get('/', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const data = await audioService.listAudioAssets(req.businessId, token);
+    const data = await audioService.listAudioAssets(req.externalBusinessId || req.businessId, token);
     return res.status(200).json(data);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -108,7 +108,7 @@ router.post('/upload', upload.single('file'), async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
     const result = await audioService.uploadAudioAsset(
-      req.businessId,
+      req.externalBusinessId || req.businessId,
       req.file,
       req.body,
       token,
@@ -132,7 +132,7 @@ router.get('/:id', async (req, res) => {
       return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Audio ID must be a positive integer.' });
     }
     const token = req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const asset = await audioService.getAudioAsset(id, token, req.businessId);
+    const asset = await audioService.getAudioAsset(id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(asset);
   } catch (err) {
     return res.status(err.status || 404).json({
@@ -151,7 +151,7 @@ router.delete('/:id', async (req, res) => {
       return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Audio ID must be a positive integer.' });
     }
     const token = req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await audioService.deleteAudioAsset(id, token, req.user, req.businessId);
+    const result = await audioService.deleteAudioAsset(id, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

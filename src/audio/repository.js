@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 const MAIN_ENGINE_TOKEN = process.env.MAIN_ENGINE_ACCESS_TOKEN || process.env.DIALYRA_ACCESS_TOKEN || '';
 
 class AudioRepository {
@@ -56,26 +56,26 @@ class AudioRepository {
 
   /**
    * Fetch all audio assets for business.
-   * Proxies to GET /api/v2/audio-assets?business_id=...
+   * Proxies to GET /audio-assets?business_id=...
    */
   async fetchAudioAssets(businessId, token) {
-    return this._request(`/api/v2/audio-assets?business_id=${businessId}&include_deleted=false`, { token });
+    return this._request(`/audio-assets?business_id=${businessId}&include_deleted=false`, { token });
   }
 
   /**
    * Fetch single audio asset by ID.
-   * Proxies to GET /api/v2/audio-assets/:id.
+   * Proxies to GET /audio-assets/:id.
    */
   async fetchAudioAssetById(id, token) {
-    return this._request(`/api/v2/audio-assets/${id}`, { token });
+    return this._request(`/audio-assets/${id}`, { token });
   }
 
   /**
    * Upload audio asset to Main Engine via multipart form-data.
-   * Proxies to POST /api/v2/audio-assets/upload.
+   * Proxies to POST /audio-assets/upload.
    */
   async uploadAudioAsset(formData, token) {
-    return this._request('/api/v2/audio-assets/upload', {
+    return this._request('/audio-assets/upload', {
       method: 'POST',
       body: formData,
       isMultipart: true,
@@ -85,10 +85,10 @@ class AudioRepository {
 
   /**
    * Delete audio asset from Main Engine.
-   * Proxies to DELETE /api/v2/audio-assets/:id.
+   * Proxies to DELETE /audio-assets/:id.
    */
   async deleteAudioAsset(id, token) {
-    return this._request(`/api/v2/audio-assets/${id}`, {
+    return this._request(`/audio-assets/${id}`, {
       method: 'DELETE',
       token
     });
@@ -96,10 +96,10 @@ class AudioRepository {
 
   /**
    * Fetch audio stream for inline playback.
-   * Proxies to GET /api/v2/audio-assets/:id/stream.
+   * Proxies to GET /audio-assets/:id/stream.
    */
   async fetchAudioStream(id, token) {
-    return this._request(`/api/v2/audio-assets/${id}/stream`, {
+    return this._request(`/audio-assets/${id}/stream`, {
       isStream: true,
       token
     });

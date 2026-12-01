@@ -7,9 +7,7 @@
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
 
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL
-  || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '')
-  || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 const MAIN_ENGINE_TOKEN = process.env.MAIN_ENGINE_ACCESS_TOKEN || process.env.DIALYRA_ACCESS_TOKEN || '';
 
 class BusinessesRepository {
@@ -46,15 +44,15 @@ class BusinessesRepository {
 
   async listBusinesses(token, userId) {
     const query = userId ? `?user_id=${encodeURIComponent(userId)}` : '';
-    return this._request(`/api/v3/businesses${query}`, { token });
+    return this._request(`/businesses${query}`, { token });
   }
 
   async getBusiness(token, id) {
-    return this._request(`/api/v3/businesses/${encodeURIComponent(id)}`, { token });
+    return this._request(`/businesses/${encodeURIComponent(id)}`, { token });
   }
 
   async createBusiness(token, payload) {
-    return this._request('/api/v3/businesses', {
+    return this._request('/businesses', {
       token,
       method: 'POST',
       body: payload
@@ -62,7 +60,7 @@ class BusinessesRepository {
   }
 
   async updateBusiness(token, id, payload) {
-    return this._request(`/api/v3/businesses/${encodeURIComponent(id)}`, {
+    return this._request(`/businesses/${encodeURIComponent(id)}`, {
       token,
       method: 'PUT',
       body: payload
@@ -70,7 +68,7 @@ class BusinessesRepository {
   }
 
   async deleteBusiness(token, id) {
-    return this._request(`/api/v3/businesses/${encodeURIComponent(id)}`, {
+    return this._request(`/businesses/${encodeURIComponent(id)}`, {
       token,
       method: 'DELETE'
     });

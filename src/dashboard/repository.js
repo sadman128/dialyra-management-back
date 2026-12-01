@@ -233,7 +233,7 @@ class DashboardRepository {
         bs.domain AS store_domain
       FROM \`call_history\` ch
       LEFT JOIN \`orders\` o ON ch.\`order_id\` = o.\`id\`
-      LEFT JOIN \`business_settings\` bs ON ch.\`business_id\` = bs.\`business_id\`
+      LEFT JOIN \`business_settings\` bs ON ch.\`business_id\` = bs.\`id\`
       WHERE ch.\`business_id\` = ?
       ORDER BY ch.\`created_at\` DESC, ch.\`id\` DESC
       LIMIT ?

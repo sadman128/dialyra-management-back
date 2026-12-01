@@ -8,7 +8,7 @@
  */
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 
 class BusinessWebhookRepository {
   /**
@@ -48,26 +48,26 @@ class BusinessWebhookRepository {
 
   /**
    * List webhook subscriptions for a business.
-   * Proxies to GET /api/v2/business-webhooks?business_id=...
+   * Proxies to GET /business-webhooks?business_id=...
    */
   async fetchWebhooks(token, businessId) {
-    return this._requestMainEngine(`/api/v2/business-webhooks?business_id=${businessId}`, { token });
+    return this._requestMainEngine(`/business-webhooks?business_id=${businessId}`, { token });
   }
 
   /**
    * Fetch single webhook subscription.
-   * Proxies to GET /api/v2/business-webhooks/:id.
+   * Proxies to GET /business-webhooks/:id.
    */
   async fetchWebhookById(token, id) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}`, { token });
+    return this._requestMainEngine(`/business-webhooks/${id}`, { token });
   }
 
   /**
    * Create a new webhook subscription in Main Engine.
-   * Proxies to POST /api/v2/business-webhooks.
+   * Proxies to POST /business-webhooks.
    */
   async createWebhook(token, payload) {
-    return this._requestMainEngine('/api/v2/business-webhooks', {
+    return this._requestMainEngine('/business-webhooks', {
       token,
       method: 'POST',
       body: payload
@@ -76,10 +76,10 @@ class BusinessWebhookRepository {
 
   /**
    * Update an existing webhook subscription.
-   * Proxies to PUT /api/v2/business-webhooks/:id.
+   * Proxies to PUT /business-webhooks/:id.
    */
   async updateWebhook(token, id, payload) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}`, {
+    return this._requestMainEngine(`/business-webhooks/${id}`, {
       token,
       method: 'PUT',
       body: payload
@@ -88,10 +88,10 @@ class BusinessWebhookRepository {
 
   /**
    * Delete / disable a webhook subscription.
-   * Proxies to DELETE /api/v2/business-webhooks/:id.
+   * Proxies to DELETE /business-webhooks/:id.
    */
   async deleteWebhook(token, id) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}`, {
+    return this._requestMainEngine(`/business-webhooks/${id}`, {
       token,
       method: 'DELETE'
     });
@@ -99,10 +99,10 @@ class BusinessWebhookRepository {
 
   /**
    * Pause a webhook subscription.
-   * Proxies to POST /api/v2/business-webhooks/:id/pause.
+   * Proxies to POST /business-webhooks/:id/pause.
    */
   async pauseWebhook(token, id) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}/pause`, {
+    return this._requestMainEngine(`/business-webhooks/${id}/pause`, {
       token,
       method: 'POST'
     });
@@ -110,10 +110,10 @@ class BusinessWebhookRepository {
 
   /**
    * Resume a webhook subscription.
-   * Proxies to POST /api/v2/business-webhooks/:id/resume.
+   * Proxies to POST /business-webhooks/:id/resume.
    */
   async resumeWebhook(token, id) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}/resume`, {
+    return this._requestMainEngine(`/business-webhooks/${id}/resume`, {
       token,
       method: 'POST'
     });
@@ -121,10 +121,10 @@ class BusinessWebhookRepository {
 
   /**
    * Trigger test ping for a webhook subscription.
-   * Proxies to POST /api/v2/business-webhooks/:id/test.
+   * Proxies to POST /business-webhooks/:id/test.
    */
   async testWebhook(token, id) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}/test`, {
+    return this._requestMainEngine(`/business-webhooks/${id}/test`, {
       token,
       method: 'POST'
     });
@@ -132,10 +132,10 @@ class BusinessWebhookRepository {
 
   /**
    * Fetch deliveries history for a webhook subscription.
-   * Proxies to GET /api/v2/business-webhooks/:id/deliveries.
+   * Proxies to GET /business-webhooks/:id/deliveries.
    */
   async fetchDeliveries(token, id) {
-    return this._requestMainEngine(`/api/v2/business-webhooks/${id}/deliveries`, { token });
+    return this._requestMainEngine(`/business-webhooks/${id}/deliveries`, { token });
   }
 }
 

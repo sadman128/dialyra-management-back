@@ -5,10 +5,8 @@
  * Handles HTTP transport and AbortSignal timeouts to Asterisk / Main Engine.
  */
 
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
-const INTERNAL_API_KEY = process.env.DIALYRA_ACCESS_TOKEN
-  || process.env.DIALYRA_API_KEY
-  || (process.env.NODE_ENV === 'production' ? '' : 'tok_calls_originate_local_dev');
+const { MAIN_ENGINE_URL } = require('../config/env');
+const INTERNAL_API_KEY = process.env.DIALYRA_ACCESS_TOKEN || process.env.DIALYRA_API_KEY || '';
 
 async function safeParseJsonResponse(res) {
   const raw = await res.text();
@@ -27,7 +25,7 @@ async function safeParseJsonResponse(res) {
 }
 
 async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60000 } = {}) {
-  const baseUrl = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || MAIN_ENGINE_URL;
+  const baseUrl = MAIN_ENGINE_URL;
   const headers = {
     'Content-Type': 'application/json',
     ...(INTERNAL_API_KEY ? {
@@ -57,10 +55,10 @@ async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60
 
 async function originateCall(payload, timeoutMs = 60000) {
   try {
-    return await requestEngine('/api/v3/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs });
+    return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs });
   } catch (err) {
     if (err.status === 404) {
-      return await requestEngine('/api/v2/call', { method: 'POST', body: payload, timeoutMs });
+      return await requestEngine('/call', { method: 'POST', body: payload, timeoutMs });
     }
     throw err;
   }
@@ -68,7 +66,7 @@ async function originateCall(payload, timeoutMs = 60000) {
 
 async function hangupCall(callId, timeoutMs = 15000) {
   try {
-    return await requestEngine(`/api/v3/runtime/calls/${encodeURIComponent(callId)}/hangup`, { method: 'POST', timeoutMs });
+    return await requestEngine(`/runtime/calls/${encodeURIComponent(callId)}/hangup`, { method: 'POST', timeoutMs });
   } catch (err) {
     if (err.status === 404) {
       return { status: 'already_ended', call_session_id: callId };
@@ -79,7 +77,7 @@ async function hangupCall(callId, timeoutMs = 15000) {
 
 async function fetchCallHistoryBySession(callSessionId, timeoutMs = 15000) {
   try {
-    return await requestEngine(`/api/v2/calls/history?call_session_id=${encodeURIComponent(callSessionId)}`, { method: 'GET', timeoutMs });
+    return await requestEngine(`/calls/history?call_session_id=${encodeURIComponent(callSessionId)}`, { method: 'GET', timeoutMs });
   } catch (err) {
     if (err.status === 404) return null;
     throw err;
@@ -87,7 +85,7 @@ async function fetchCallHistoryBySession(callSessionId, timeoutMs = 15000) {
 }
 
 async function fetchSipTrunks(timeoutMs = 15000) {
-  return requestEngine('/api/v3/sip-trunks', { method: 'GET', timeoutMs });
+  return requestEngine('/sip-trunks', { method: 'GET', timeoutMs });
 }
 
 module.exports = {

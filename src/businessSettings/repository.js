@@ -8,7 +8,7 @@
 const db = require('../config/database');
 const { safeParseJsonResponse } = require('../utils/engineClient');
 
-const MAIN_ENGINE_URL = process.env.MAIN_ENGINE_URL || process.env.DIALYRA_API_BASE_URL?.replace(/\/api\/v3$/, '') || 'http://127.0.0.1:5001';
+const { MAIN_ENGINE_URL } = require('../config/env');
 
 class BusinessSettingsRepository {
   /**
@@ -28,10 +28,10 @@ class BusinessSettingsRepository {
         bh.is_active AS schedule_active,
         GROUP_CONCAT(bhd.day_of_week ORDER BY FIELD(bhd.day_of_week, 'Sat','Sun','Mon','Tue','Wed','Thu','Fri')) AS active_calling_days
       FROM \`business_settings\` bs
-      LEFT JOIN \`business_hours\` bh ON bs.business_id = bh.business_id AND bh.is_active = 1
+      LEFT JOIN \`business_hours\` bh ON bs.id = bh.business_id AND bh.is_active = 1
       LEFT JOIN \`business_hour_days\` bhd ON bh.id = bhd.business_hour_id
-      WHERE bs.business_id = ?
-      GROUP BY bs.business_id, bh.id
+      WHERE bs.id = ?
+      GROUP BY bs.id, bh.id
       LIMIT 1
     `, [businessId]);
 
@@ -69,7 +69,7 @@ class BusinessSettingsRepository {
     const [result] = await db.query(`
       UPDATE \`business_settings\`
       SET ${updates.join(', ')}, \`updated_at\` = NOW()
-      WHERE \`business_id\` = ?
+      WHERE \`id\` = ?
     `, values);
 
     return result.affectedRows > 0;
@@ -309,7 +309,7 @@ class BusinessSettingsRepository {
    */
   async checkCodeExists(code) {
     const [rows] = await db.query(
-      'SELECT business_id FROM `business_settings` WHERE `business_code` = ? LIMIT 1',
+      'SELECT id FROM `business_settings` WHERE `business_code` = ? LIMIT 1',
       [code]
     );
     return rows.length > 0;
@@ -323,7 +323,7 @@ class BusinessSettingsRepository {
    */
   async updateBusinessCode(businessId, newCode) {
     const [result] = await db.query(
-      'UPDATE `business_settings` SET `business_code` = ?, `updated_at` = NOW() WHERE `business_id` = ?',
+      'UPDATE `business_settings` SET `business_code` = ?, `updated_at` = NOW() WHERE `id` = ?',
       [newCode, businessId]
     );
     return result.affectedRows > 0;
@@ -337,7 +337,7 @@ class BusinessSettingsRepository {
    */
   async updateDefaultFlow(businessId, flowId) {
     const [result] = await db.query(
-      'UPDATE `business_settings` SET `default_flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ?',
+      'UPDATE `business_settings` SET `default_flow_id` = ?, `updated_at` = NOW() WHERE `id` = ?',
       [flowId, businessId]
     );
     return result.affectedRows > 0;
@@ -397,7 +397,7 @@ class BusinessSettingsRepository {
       ...(token ? { Authorization: `Bearer ${token}` } : {})
     };
     try {
-      const res = await fetch(`${MAIN_ENGINE_URL}/api/v2/businesses/${encodeURIComponent(businessId)}`, {
+      const res = await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(businessId)}`, {
         method: 'GET',
         headers: authHeaders
       });
@@ -415,22 +415,28 @@ class BusinessSettingsRepository {
     };
 
     try {
+      const [bsRows] = await db.query(
+        'SELECT `external_business_id` FROM `business_settings` WHERE `id` = ? LIMIT 1',
+        [businessId]
+      );
+      const targetExtId = bsRows.length > 0 && bsRows[0].external_business_id ? bsRows[0].external_business_id : businessId;
+
       if (businessFields && Object.keys(businessFields).length > 0) {
-        await fetch(`${MAIN_ENGINE_URL}/api/v2/businesses/${encodeURIComponent(businessId)}`, {
+        await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(targetExtId)}`, {
           method: 'PUT',
           headers: authHeaders,
           body: JSON.stringify(businessFields)
         });
       }
       if (settingsFields && Object.keys(settingsFields).length > 0) {
-        await fetch(`${MAIN_ENGINE_URL}/api/v2/businesses/${encodeURIComponent(businessId)}/settings`, {
+        await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(targetExtId)}/settings`, {
           method: 'PUT',
           headers: authHeaders,
           body: JSON.stringify(settingsFields)
         });
       }
       if (inboundFields && Object.keys(inboundFields).length > 0) {
-        await fetch(`${MAIN_ENGINE_URL}/api/v2/businesses/${encodeURIComponent(businessId)}/inbound-call-config`, {
+        await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(targetExtId)}/inbound-call-config`, {
           method: 'PUT',
           headers: authHeaders,
           body: JSON.stringify(inboundFields)
@@ -443,10 +449,10 @@ class BusinessSettingsRepository {
 
   /**
    * Update authenticated user's profile (full_name, email) via Main Engine API v2.
-   * Spec: PUT /api/v2/auth/users
+   * Spec: PUT /auth/users
    */
   async updateUserProfileInMainEngine(token, payload) {
-    const url = `${MAIN_ENGINE_URL}/api/v2/auth/users`;
+    const url = `${MAIN_ENGINE_URL}/auth/users`;
     const res = await fetch(url, {
       method: 'PUT',
       headers: {
@@ -468,10 +474,10 @@ class BusinessSettingsRepository {
 
   /**
    * Change authenticated user's own password via Main Engine API v2.
-   * Spec: PUT /api/v2/auth/users/password
+   * Spec: PUT /auth/users/password
    */
   async changePasswordInMainEngine(token, { current_password, new_password, idempotency_key }) {
-    const url = `${MAIN_ENGINE_URL}/api/v2/auth/users/password`;
+    const url = `${MAIN_ENGINE_URL}/auth/users/password`;
     const res = await fetch(url, {
       method: 'PUT',
       headers: {
