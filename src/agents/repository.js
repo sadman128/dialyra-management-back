@@ -16,7 +16,10 @@ class AgentsRepository {
    * Helper to make HTTP requests to the Main Engine.
    */
   async _request(path, options = {}) {
-    const url = `${MAIN_ENGINE_URL}${path}`;
+    const baseUrl = path.startsWith('/auth/')
+      ? MAIN_ENGINE_URL
+      : MAIN_ENGINE_URL.replace(/\/api\/v2\/?$/, '/api/v3');
+    const url = `${baseUrl}${path}`;
     const headers = {
       'Content-Type': 'application/json',
       ...(options.token ? { 'Authorization': `Bearer ${options.token}` } : (MAIN_ENGINE_TOKEN ? { 'Authorization': `Bearer ${MAIN_ENGINE_TOKEN}` } : {})),

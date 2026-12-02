@@ -156,8 +156,9 @@ class AgentsService {
   async listAgents(businessId, token) {
     const bizId = this._requireBusinessId(businessId);
     const remote = await agentsRepository.fetchAgents(bizId, token);
-    if (remote && Array.isArray(remote.items)) {
-      return remote;
+    const remoteList = remote && (Array.isArray(remote.items) ? remote.items : Array.isArray(remote.agents) ? remote.agents : null);
+    if (remoteList) {
+      return { ...remote, items: remoteList };
     }
 
     // Graceful fallback for local dev when Main Engine is disconnected
