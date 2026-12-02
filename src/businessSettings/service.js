@@ -55,6 +55,7 @@ class BusinessSettingsService {
       platform_version: platformVersion,
       webhook_url: webhookUrl,
       domain: raw.domain,
+      email: meBiz?.email || '',
       phone: meBiz?.phone || '',
       allow_global_sip_fallback: Boolean(meBiz?.allow_global_sip_fallback),
       sip_login_prefix: meBiz?.sip_login_prefix ?? null,
@@ -196,8 +197,8 @@ class BusinessSettingsService {
     }
     if (updates.timezone) businessFields.timezone = updates.timezone;
     if (payload.phone !== undefined) businessFields.phone = String(payload.phone).trim();
+    if (payload.email !== undefined) businessFields.email = payload.email ? String(payload.email).trim() : null;
     if (payload.allow_global_sip_fallback !== undefined) businessFields.allow_global_sip_fallback = Boolean(payload.allow_global_sip_fallback);
-    if (payload.sip_login_prefix !== undefined) businessFields.sip_login_prefix = payload.sip_login_prefix ? String(payload.sip_login_prefix).trim() : null;
 
     if (updates.default_flow_id !== undefined) settingsFields.default_flow_id = updates.default_flow_id;
     if (updates.concurrent_calls !== undefined) settingsFields.max_concurrent_calls = updates.concurrent_calls;

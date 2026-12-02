@@ -51,6 +51,26 @@ class AgentsRepository {
   }
 
   /**
+   * Fetch users visible to the authenticated account.
+   * Proxies to GET /auth/users.
+   */
+  async fetchUsers(token) {
+    return this._request('/auth/users', { token });
+  }
+
+  /**
+   * Create a general user with agent membership in Main Engine.
+   * Proxies to POST /auth/users.
+   */
+  async createUser(body, token) {
+    return this._request('/auth/users', {
+      method: 'POST',
+      body,
+      token
+    });
+  }
+
+  /**
    * Fetch all agents for a business.
    * Proxies to GET /agents?business_id=...
    */

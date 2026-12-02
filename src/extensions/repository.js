@@ -105,10 +105,22 @@ class ExtensionsRepository {
    * Bind SIP extension to an Agent.
    * Proxies to POST /agents/extensions/:id/bind.
    */
-  async bindExtensionToAgent(id, agentId, token) {
+  async bindExtensionToAgent(id, userId, token) {
     return this._request(`/agents/extensions/${id}/bind`, {
       method: 'POST',
-      body: { agent_id: Number(agentId) },
+      body: { user_id: Number(userId), is_primary: true },
+      token
+    });
+  }
+
+  /**
+   * Assign or transfer an extension to an Agent by agent_id.
+   * Proxies to PUT /agents/:agent_id/extensions.
+   */
+  async assignExtensionToAgent(agentId, extension, token, transfer = true) {
+    return this._request(`/agents/${agentId}/extensions`, {
+      method: 'PUT',
+      body: { extension: String(extension), transfer: Boolean(transfer) },
       token
     });
   }

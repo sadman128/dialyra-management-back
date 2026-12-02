@@ -64,6 +64,93 @@ class AgentsService {
   }
 
   /**
+   * List active users with active `agent` membership in the active business.
+   */
+  async listEligibleUsers(businessId, token) {
+    const bizId = this._requireBusinessId(businessId);
+    const [usersRes, agentsRes] = await Promise.all([
+      agentsRepository.fetchUsers(token),
+      this.listAgents(bizId, token).catch(() => ({ items: [] }))
+    ]);
+
+    const existingAgents = Array.isArray(agentsRes?.items) ? agentsRes.items : [];
+    const agentByUserId = new Map();
+    for (const ag of existingAgents) {
+      if (ag.user_id) agentByUserId.set(Number(ag.user_id), Number(ag.id));
+    }
+
+    const rawItems = Array.isArray(usersRes?.items) ? usersRes.items : [];
+    const eligible = [];
+
+    for (const entry of rawItems) {
+      const user = entry?.user || entry;
+      if (!user || !user.id || String(user.status || '').toLowerCase() !== 'active') continue;
+
+      const memberships = Array.isArray(entry?.memberships) ? entry.memberships : null;
+      if (memberships) {
+        const hasAgentMembership = memberships.some(
+          (m) =>
+            Number(m.business_id) === bizId &&
+            String(m.membership_role || '').toLowerCase() === 'agent' &&
+            String(m.membership_status || '').toLowerCase() === 'active'
+        );
+        if (!hasAgentMembership) continue;
+      }
+
+      const uid = Number(user.id);
+      const boundAgentId = agentByUserId.get(uid) || null;
+      eligible.push({
+        id: uid,
+        full_name: user.full_name || user.name || user.email || `User #${uid}`,
+        email: user.email || '',
+        role: user.role || 'general',
+        already_agent: Boolean(boundAgentId),
+        agent_id: boundAgentId
+      });
+    }
+
+    return { items: eligible };
+  }
+
+  /**
+   * Create a new general user with active `agent` membership in the active business.
+   */
+  async createAgentUser(businessId, payload = {}, token) {
+    const bizId = this._requireBusinessId(businessId);
+    const fullName = typeof payload.full_name === 'string' ? payload.full_name.trim() : '';
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+    const password = typeof payload.password === 'string' ? payload.password : '';
+
+    if (!fullName) {
+      const err = new Error('Full name is required.');
+      err.status = 400;
+      throw err;
+    }
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      const err = new Error('Valid email is required.');
+      err.status = 400;
+      throw err;
+    }
+    if (password.length < 8 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+      const err = new Error('Password must be at least 8 characters and include a letter and a number.');
+      err.status = 400;
+      throw err;
+    }
+
+    return agentsRepository.createUser(
+      {
+        full_name: fullName,
+        email,
+        password,
+        role: 'general',
+        business_id: bizId,
+        membership_role: 'agent'
+      },
+      token
+    );
+  }
+
+  /**
    * List all agents for the active business.
    */
   async listAgents(businessId, token) {
@@ -108,8 +195,23 @@ class AgentsService {
    */
   async createAgent(businessId, payload = {}, token, actor = {}) {
     const bizId = this._requireBusinessId(businessId);
+    const userId = sanitizeId(payload.user_id);
+    if (!userId) {
+      const err = new Error('user_id is required and must reference an eligible agent user.');
+      err.status = 400;
+      throw err;
+    }
     if (typeof payload.name !== 'string' || !payload.name.trim()) {
       const err = new Error('Agent name is required.');
+      err.status = 400;
+      throw err;
+    }
+    const rawExt = payload.sip_extension ?? payload.extension;
+    const sipExt = rawExt !== undefined && rawExt !== null && String(rawExt).trim() !== ''
+      ? String(rawExt).trim()
+      : null;
+    if (sipExt && !/^\d{2,16}$/.test(sipExt)) {
+      const err = new Error('sip_extension must be 2 to 16 digits.');
       err.status = 400;
       throw err;
     }
@@ -122,11 +224,11 @@ class AgentsService {
 
     const body = {
       business_id: bizId,
-      user_id: actor.id,
+      user_id: userId,
       name: payload.name.trim(),
       email: (typeof payload.email === 'string' && payload.email.trim()) ? payload.email.trim() : `agent_${Date.now()}@store.com`,
       phone: typeof payload.phone === 'string' ? payload.phone.trim() || null : null,
-      sip_extension: payload.sip_extension || payload.extension || null,
+      ...(sipExt ? { sip_extension: sipExt } : {}),
       status: payload.status || 'active',
       availability_status: payload.availability_status || 'offline',
       max_concurrent_calls: maxCalls,
@@ -161,7 +263,7 @@ class AgentsService {
    */
   async updateAgent(agentId, payload = {}, token, actor = {}, businessId) {
     const bizId = this._requireBusinessId(businessId);
-    const cleanPayload = pickAllowed(payload, ['name', 'email', 'phone', 'sip_extension', 'status', 'availability_status', 'max_concurrent_calls', 'skills', 'metadata']);
+    const cleanPayload = pickAllowed(payload, ['name', 'phone', 'status', 'availability_status', 'max_concurrent_calls', 'skills']);
     if (cleanPayload.name !== undefined && (typeof cleanPayload.name !== 'string' || !cleanPayload.name.trim())) {
       const err = new Error('Agent name must be a non-empty string.');
       err.status = 400;

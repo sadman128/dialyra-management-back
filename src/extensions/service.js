@@ -126,7 +126,7 @@ class ExtensionsService {
 
     const body = {
       business_id: bizId,
-      user_id: actor.id,
+      ...(payload.user_id ? { user_id: Number(payload.user_id) } : {}),
       extension: cleanExt,
       password: (typeof payload.password === 'string' && payload.password.trim()) ? payload.password : generatedSecret,
       display_name: (typeof payload.display_name === 'string' && payload.display_name.trim()) ? payload.display_name.trim() : `Extension ${cleanExt}`,
@@ -165,7 +165,7 @@ class ExtensionsService {
    */
   async updateExtension(id, payload = {}, token, actor = {}, businessId) {
     const bizId = this._requireBusinessId(businessId);
-    const cleanPayload = pickAllowed(payload, ['extension', 'password', 'display_name', 'type', 'transport', 'context', 'allow', 'dtmf_mode', 'status']);
+    const cleanPayload = pickAllowed(payload, ['extension', 'password', 'display_name', 'type', 'transport', 'context', 'allow', 'dtmf_mode', 'status', 'is_active']);
     const existing = await this.getExtension(id, token, bizId);
     const remote = await extensionsRepository.updateExtension(id, cleanPayload, token);
 
@@ -221,9 +221,20 @@ class ExtensionsService {
       throw err;
     }
 
-    await this.getExtension(id, token, bizId);
-    await agentsService.getAgent(aid, token, bizId);
-    const remote = await extensionsRepository.bindExtensionToAgent(id, aid, token);
+    const ext = await this.getExtension(id, token, bizId);
+    const agent = await agentsService.getAgent(aid, token, bizId);
+    const targetUserId = agent?.user_id ? Number(agent.user_id) : aid;
+    let remote;
+    try {
+      remote = await extensionsRepository.bindExtensionToAgent(id, targetUserId, token);
+    } catch (err) {
+      const extNumber = ext?.extension || ext?.extension_number;
+      if (extNumber && err.status && err.status >= 400 && err.status < 500) {
+        remote = await extensionsRepository.assignExtensionToAgent(aid, extNumber, token, true);
+      } else {
+        throw err;
+      }
+    }
 
     const existing = devExtensions.get(Number(id));
     if (existing) {

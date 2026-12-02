@@ -422,11 +422,17 @@ class BusinessSettingsRepository {
       const targetExtId = bsRows.length > 0 && bsRows[0].external_business_id ? bsRows[0].external_business_id : businessId;
 
       if (businessFields && Object.keys(businessFields).length > 0) {
-        await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(targetExtId)}`, {
+        const res = await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(targetExtId)}`, {
           method: 'PUT',
           headers: authHeaders,
           body: JSON.stringify(businessFields)
         });
+        if (!res.ok) {
+          const errBody = await res.json().catch(() => ({}));
+          const err = new Error(errBody.message || errBody.error || `Failed to update business (${res.status})`);
+          err.status = res.status;
+          throw err;
+        }
       }
       if (settingsFields && Object.keys(settingsFields).length > 0) {
         await fetch(`${MAIN_ENGINE_URL}/businesses/${encodeURIComponent(targetExtId)}/settings`, {
@@ -443,6 +449,7 @@ class BusinessSettingsRepository {
         });
       }
     } catch (err) {
+      if (err.status) throw err;
       console.warn(`[SETTINGS SYNC] Non-fatal Main Engine sync warning for business #${businessId}:`, err.message);
     }
   }

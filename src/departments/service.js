@@ -11,7 +11,7 @@ const logService = require('../log/service');
 const agentsService = require('../agents/service');
 const { sanitizeId, pickAllowed } = require('../utils/validation');
 
-const VALID_STRATEGIES = new Set(['round_robin', 'simultaneous', 'least_recent', 'sequential', 'least_busy']);
+const VALID_STRATEGIES = new Set(['round_robin', 'least_busy', 'priority', 'random', 'skill_based', 'simultaneous', 'least_recent', 'sequential']);
 
 const devDepartments = new Map([
   [1, {

@@ -18,7 +18,7 @@ router.param('id', validateIntParam('id', 'Extension ID'));
 router.get('/', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const data = await extensionsService.listExtensions(req.businessId, token);
+    const data = await extensionsService.listExtensions(req.externalBusinessId || req.businessId, token);
     return res.status(200).json(data);
   } catch (err) {
     return res.status(err.status || 500).json({
@@ -33,7 +33,7 @@ router.get('/', async (req, res) => {
 router.post('/', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const created = await extensionsService.createExtension(req.businessId, req.body, token, req.user);
+    const created = await extensionsService.createExtension(req.externalBusinessId || req.businessId, req.body, token, req.user);
     return res.status(201).json(created);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -48,7 +48,7 @@ router.post('/', requirePlainObject, async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const ext = await extensionsService.getExtension(req.params.id, token, req.businessId);
+    const ext = await extensionsService.getExtension(req.params.id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(ext);
   } catch (err) {
     return res.status(err.status || 404).json({
@@ -63,7 +63,7 @@ router.get('/:id', async (req, res) => {
 router.put('/:id', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const updated = await extensionsService.updateExtension(req.params.id, req.body, token, req.user, req.businessId);
+    const updated = await extensionsService.updateExtension(req.params.id, req.body, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(updated);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -78,7 +78,7 @@ router.put('/:id', requirePlainObject, async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await extensionsService.deleteExtension(req.params.id, token, req.user, req.businessId);
+    const result = await extensionsService.deleteExtension(req.params.id, token, req.user, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({
@@ -93,7 +93,7 @@ router.delete('/:id', async (req, res) => {
 router.post('/:id/bind', requirePlainObject, async (req, res) => {
   try {
     const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
-    const result = await extensionsService.bindExtensionToAgent(req.params.id, req.body.agent_id, token, req.businessId);
+    const result = await extensionsService.bindExtensionToAgent(req.params.id, req.body.user_id ?? req.body.agent_id, token, req.externalBusinessId || req.businessId);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

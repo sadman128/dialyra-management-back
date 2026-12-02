@@ -44,6 +44,36 @@ router.post('/', requirePlainObject, async (req, res) => {
   }
 });
 
+// GET /api/v1/agents/eligible-users - List users with active `agent` membership in business
+router.get('/eligible-users', async (req, res) => {
+  try {
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
+    const data = await agentsService.listEligibleUsers(req.externalBusinessId || req.businessId, token);
+    return res.status(200).json(data);
+  } catch (err) {
+    return res.status(err.status || 500).json({
+      success: false,
+      error: 'ELIGIBLE_USERS_FETCH_FAILED',
+      message: err.message
+    });
+  }
+});
+
+// POST /api/v1/agents/users - Create a general user with `agent` membership
+router.post('/users', requirePlainObject, async (req, res) => {
+  try {
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
+    const created = await agentsService.createAgentUser(req.externalBusinessId || req.businessId, req.body, token);
+    return res.status(201).json(created);
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: 'AGENT_USER_CREATION_FAILED',
+      message: err.message
+    });
+  }
+});
+
 // GET /api/v1/agents/:id - Get agent details
 router.get('/:id', async (req, res) => {
   try {
