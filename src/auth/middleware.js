@@ -73,23 +73,44 @@ function authenticateCallback(req, res, next) {
   });
 }
 
+function parseCookieValue(cookieHeader, name) {
+  if (typeof cookieHeader !== 'string' || !cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      const raw = part.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+  return null;
+}
+
 async function authenticate(req, res, next) {
   try {
     const authHeader = req.headers['authorization'];
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      return res.status(401).json({
-        success: false,
-        error: 'UNAUTHORIZED',
-        message: 'Missing or malformed Authorization header. Expected "Bearer <token>".'
-      });
+    let token = authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.substring(7).trim()
+      : null;
+
+    if (!token) {
+      token = parseCookieValue(req.headers['cookie'], 'access_token');
+      if (token && !req.headers['authorization']) {
+        req.headers['authorization'] = `Bearer ${token}`;
+      }
     }
 
-    const token = authHeader.substring(7).trim();
     if (!token) {
       return res.status(401).json({
         success: false,
         error: 'UNAUTHORIZED',
-        message: 'Empty Bearer token provided.'
+        message: 'Missing authentication token.'
       });
     }
 
@@ -197,4 +218,4 @@ function requireBusinessContext(req, res, next) {
   next();
 }
 
-module.exports = { authenticate, authenticateCallback, requireBusinessContext };
+module.exports = { authenticate, authenticateCallback, requireBusinessContext, parseCookieValue };

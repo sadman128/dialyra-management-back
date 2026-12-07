@@ -10,6 +10,7 @@ const cronEngagedRepo = require('./repository');
 const callHistoryService = require('../../callHistory/service');
 const callbackService = require('../../calls/callback/service');
 const logService = require('../../log/service');
+const storeCallback = require('../../utils/storeCallback');
 
 const ENGAGED_TIMEOUT_SECONDS = 300; // 5 minutes max wait for response
 
@@ -155,6 +156,22 @@ class CronEngagedService {
           context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, attempt: newAttempt, should_retry: shouldRetry }
         }
       );
+
+      storeCallback.dispatch(item.business_id, {
+        event: shouldRetry ? 'dialyra.retry_scheduled' : 'dialyra.call_failed',
+        order_id: item.external_order_id || String(item.order_id),
+        dialyra_order_id: item.order_id,
+        call_session_id: sessionKey,
+        call_status: shouldRetry ? 'retry_scheduled' : 'failed',
+        customer_response: 'timeout_hangup',
+        attempt_number: newAttempt,
+        should_retry: shouldRetry,
+        retry_delay_mins: shouldRetry ? retryDelayMins : null,
+        duration_seconds: elapsed,
+        message: shouldRetry
+          ? `Call timed out after ${elapsed}s (Attempt #${newAttempt}). Retry scheduled in ${retryDelayMins}m.`
+          : `Call timed out after ${elapsed}s (Attempt #${newAttempt}). Max retries exhausted; marked failed.`
+      }, item.order_id).catch(() => {});
 
       summary.timedOut++;
     }

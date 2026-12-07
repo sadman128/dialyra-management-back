@@ -9,14 +9,28 @@
 const express = require('express');
 const router = express.Router();
 const authService = require('./service');
-const { authenticate } = require('./middleware');
+const { authenticate, parseCookieValue } = require('./middleware');
 const { requirePlainObject } = require('../utils/validation');
+
+function getAuthCookieOptions(req) {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: Boolean(isHttps),
+    sameSite: isHttps ? 'none' : 'lax',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  };
+}
 
 // POST /api/v1/auth/login - Authenticate vendor with Main Engine
 router.post('/login', requirePlainObject, async (req, res) => {
   try {
     const { email, password } = req.body;
     const result = await authService.login(email, password);
+    if (result?.access_token) {
+      res.cookie('access_token', result.access_token, getAuthCookieOptions(req));
+    }
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 401).json({
@@ -60,11 +74,14 @@ router.get('/me', authenticate, async (req, res) => {
   });
 });
 
-// POST /api/v1/auth/logout - Revoke session & invalidate Bearer token
+// POST /api/v1/auth/logout - Revoke session & invalidate Bearer token / HttpOnly cookie
 router.post('/logout', async (req, res) => {
   const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : null;
+  const headerToken = authHeader && authHeader.startsWith('Bearer ') ? authHeader.substring(7).trim() : null;
+  const token = headerToken || parseCookieValue(req.headers['cookie'], 'access_token');
   const result = await authService.logout(token);
+  const { maxAge: _unused, ...clearOpts } = getAuthCookieOptions(req);
+  res.clearCookie('access_token', clearOpts);
   return res.status(200).json(result);
 });
 

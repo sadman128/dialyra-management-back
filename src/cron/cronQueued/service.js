@@ -8,6 +8,7 @@
 const cronQueuedRepo = require('./repository');
 const businessSettingsService = require('../../businessSettings/service');
 const logService = require('../../log/service');
+const storeCallback = require('../../utils/storeCallback');
 
 const BACKEND_CALLBACK_BASE = process.env.BACKEND_PUBLIC_URL || `http://127.0.0.1:${process.env.PORT || 5000}`;
 
@@ -98,6 +99,15 @@ class CronQueuedService {
               context: { queue_id: item.queue_id, order_id: item.order_id, call_id: callId }
             }
           );
+          storeCallback.dispatch(item.business_id, {
+            event: 'dialyra.call_engaged',
+            order_id: extOrderId,
+            dialyra_order_id: item.order_id,
+            call_session_id: callId,
+            call_status: 'engaged',
+            attempt_number: 1,
+            message: 'Confirmation call initiated (Attempt #1).'
+          }, item.order_id).catch(() => {});
         })
         .catch(async (err) => {
           await cronQueuedRepo.rollbackQueuedCall(item.queue_id).catch(() => {});
@@ -110,6 +120,14 @@ class CronQueuedService {
               context: { queue_id: item.queue_id, order_id: item.order_id, status: err.status, error: err.message, data: err.data }
             }
           );
+          storeCallback.dispatch(item.business_id, {
+            event: 'dialyra.call_origination_failed',
+            order_id: extOrderId,
+            dialyra_order_id: item.order_id,
+            call_status: 'queued',
+            attempt_number: 1,
+            message: `Call origination failed (${err.message}). Re-queued for next cycle.`
+          }, item.order_id).catch(() => {});
         })
         .finally(() => {
           pendingDispatches.delete(dispatchPromise);

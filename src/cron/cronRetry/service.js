@@ -8,6 +8,7 @@
 const cronRetryRepo = require('./repository');
 const businessSettingsService = require('../../businessSettings/service');
 const logService = require('../../log/service');
+const storeCallback = require('../../utils/storeCallback');
 
 const BACKEND_CALLBACK_BASE = process.env.BACKEND_PUBLIC_URL || `http://127.0.0.1:${process.env.PORT || 5000}`;
 const pendingDispatches = new Set();
@@ -78,6 +79,15 @@ class CronRetryService {
               context: { queue_id: item.queue_id, order_id: item.order_id, call_id: callId, prior_attempts: item.attempt_count }
             }
           );
+          storeCallback.dispatch(item.business_id, {
+            event: 'dialyra.call_engaged',
+            order_id: extOrderId,
+            dialyra_order_id: item.order_id,
+            call_session_id: callId,
+            call_status: 'engaged',
+            attempt_number: item.attempt_count + 1,
+            message: `Retry confirmation call initiated (Attempt #${item.attempt_count + 1}).`
+          }, item.order_id).catch(() => {});
         })
         .catch(async (err) => {
           await cronRetryRepo.rollbackRetryCall(item.queue_id).catch(() => {});
@@ -88,6 +98,14 @@ class CronRetryService {
               context: { queue_id: item.queue_id, order_id: item.order_id, error: err.message }
             }
           );
+          storeCallback.dispatch(item.business_id, {
+            event: 'dialyra.call_origination_failed',
+            order_id: extOrderId,
+            dialyra_order_id: item.order_id,
+            call_status: 'retry_scheduled',
+            attempt_number: item.attempt_count + 1,
+            message: `Retry call origination failed (${err.message}). Re-queued for retry.`
+          }, item.order_id).catch(() => {});
         })
         .finally(() => {
           pendingDispatches.delete(dispatchPromise);

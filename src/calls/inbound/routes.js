@@ -26,9 +26,7 @@ const orderService = require('../../orders/service');
 const flowService = require('../../flows/service');
 const logService = require('../../log/service');
 const { normalizePhone } = require('../../utils/phoneNormalizer');
-
-// In-Flight Order Lock: Tracks orders currently being processed to prevent simultaneous retry race conditions
-const inFlightOrders = new Set();
+const duplicateChecker = require('./duplicateChecker');
 
 /**
  * Common inbound webhook request handler.
@@ -192,7 +190,7 @@ async function handleInboundWebhook(req, res) {
 
     // Universal In-Flight Deduplication for ALL order & product actions
     const inFlightKey = `${business.business_id}:${entity}:${action}:${externalId}`;
-    if (inFlightOrders.has(inFlightKey)) {
+    if (duplicateChecker.isInFlight(inFlightKey)) {
       return res.status(200).json({
         code: `${entity}_received`,
         status: 'already_processing',
@@ -203,7 +201,7 @@ async function handleInboundWebhook(req, res) {
       });
     }
 
-    inFlightOrders.add(inFlightKey);
+    duplicateChecker.markInFlight(inFlightKey);
 
     // Acknowledge 200 immediately so webhook caller does not wait or retry
     res.status(200).json({
@@ -263,8 +261,20 @@ async function handleInboundWebhook(req, res) {
             resolvedFlowId
           });
         } else {
+          const phoneDup = duplicateChecker.checkRecentPhoneOrder(business.business_id, normalizedPhone);
+          const effectiveBusiness = phoneDup.duplicate
+            ? { ...business, call_enabled: 0 }
+            : business;
+          if (phoneDup.duplicate) {
+            const msg = `[INBOUND] Duplicate phone ${normalizedPhone} within 1m TTL for Order #${externalId} (Business #${business.business_id}). Saved as no_auto_call.`;
+            console.warn(msg);
+            await logService.logCaution(msg, {
+              business_id: business.business_id,
+              context: { external_order_id: String(externalId), phone: normalizedPhone, retry_after_ms: phoneDup.retryAfterMs }
+            }).catch(() => {});
+          }
           await orderService.createOrder({
-            business,
+            business: effectiveBusiness,
             dto,
             resolvedItems: productCheck.resolvedItems,
             normalizedPhone,
@@ -277,7 +287,7 @@ async function handleInboundWebhook(req, res) {
           context: { entity, action, external_id: String(externalId), error: asyncErr.message }
         }).catch(() => {});
       } finally {
-        inFlightOrders.delete(inFlightKey);
+        duplicateChecker.clearInFlight(inFlightKey);
       }
     });
     return;

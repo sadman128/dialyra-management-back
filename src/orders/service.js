@@ -10,7 +10,7 @@ const orderRepository = require('./repository');
 const logService = require('../log/service');
 const db = require('../config/database');
 const engineClient = require('../utils/engineClient');
-const { assertPublicWebhookTarget } = require('../utils/urlSecurity');
+const storeCallback = require('../utils/storeCallback');
 
 class OrderService {
   /**
@@ -148,6 +148,19 @@ class OrderService {
           }
         );
       }
+
+      storeCallback.dispatch(business, {
+        event: 'dialyra.order_received',
+        order_id: externalOrderId,
+        dialyra_order_id: orderId,
+        customer_phone: normalizedPhone,
+        call_status: callStatus,
+        message: isDnc
+          ? 'Order received in Dialyra. Calling suppressed (number is on DNC list).'
+          : autoCallOn
+            ? 'Order received in Dialyra and queued for confirmation call.'
+            : 'Order received in Dialyra (auto-call is disabled).'
+      }, orderId).catch(() => {});
 
       return {
         success: true,
@@ -345,6 +358,15 @@ class OrderService {
       { business_id: businessId, context: { order_id: existing.id, external_order_id: externalOrderId } }
     );
 
+    storeCallback.dispatch(business, {
+      event: 'dialyra.order_updated',
+      order_id: externalOrderId,
+      dialyra_order_id: existing.id,
+      customer_phone: normalizedPhone,
+      call_status: existing.call_status,
+      message: 'Order details updated in Dialyra.'
+    }, existing.id).catch(() => {});
+
     return {
       updated: true,
       orderId: existing.id,
@@ -381,6 +403,15 @@ class OrderService {
       { business_id: businessId, context: { order_id: order.id, call_status: callStatus } }
     );
 
+    storeCallback.dispatch(business, {
+      event: 'dialyra.order_restored',
+      order_id: order.external_order_id || String(order.id),
+      dialyra_order_id: order.id,
+      customer_phone: normalizedPhone || order.customer_phone,
+      call_status: callStatus,
+      message: `Order restored in Dialyra with status '${callStatus}'.`
+    }, order.id).catch(() => {});
+
     return {
       restored: true,
       orderId: order.id,
@@ -401,6 +432,15 @@ class OrderService {
         : `Delete webhook ignored: Vendor Order #${externalOrderId} not found in business #${businessId}.`,
       { business_id: businessId, context: { external_order_id: String(externalOrderId), deleted: Boolean(res) } }
     );
+    if (res) {
+      storeCallback.dispatch(businessId, {
+        event: 'dialyra.order_deleted',
+        order_id: String(externalOrderId),
+        dialyra_order_id: res.orderId,
+        call_status: 'deleted',
+        message: 'Order marked deleted and removed from call queue in Dialyra.'
+      }, res.orderId).catch(() => {});
+    }
     return {
       success: true,
       deleted: Boolean(res),
@@ -613,22 +653,37 @@ class OrderService {
       }
     );
 
-    // 4. Outbound Merchant Webhook (Fire & Forget / Async)
+    // 4. Outbound Merchant Callback (Fire & Forget / Async)
     if (settings.callback_url) {
-      this._dispatchMerchantWebhook(settings.callback_url, settings.callback_secret, {
-        event: 'dialyra.call_completed',
+      const outcomeEventMap = {
+        confirmed: 'dialyra.call_confirmed',
+        cancelled: 'dialyra.call_cancelled',
+        transferred: 'dialyra.call_transferred',
+        retry_scheduled: 'dialyra.retry_scheduled',
+        failed: 'dialyra.call_failed'
+      };
+      const eventName = outcomeEventMap[orderCallStatus] || 'dialyra.call_completed';
+      const noteMsg = orderCallStatus === 'retry_scheduled'
+        ? `Call attempt #${attemptNumber} ended (${customerResponse}). Retry scheduled in ${delayMins}m.`
+        : `Call attempt #${attemptNumber} finished: ${orderCallStatus} (response: ${customerResponse}${dtmfKey ? `, DTMF: ${dtmfKey}` : ''}, duration: ${durationSeconds}s).`;
+
+      storeCallback.dispatch(settings, {
+        event: eventName,
         order_id: order.external_order_id || String(order.id),
+        dialyra_order_id: order.id,
+        call_session_id: callSessionId,
         customer_phone: order.customer_phone,
         customer_response: customerResponse,
         call_status: orderCallStatus,
         dtmf_key: dtmfKey,
+        attempt_number: attemptNumber,
+        should_retry: shouldRetry,
+        retry_delay_mins: shouldRetry ? delayMins : null,
         duration_seconds: durationSeconds,
         billsec,
         recording_url: recordingUrl,
-        timestamp: new Date().toISOString()
-      }, order.id).catch(err => {
-        console.warn(`[MERCHANT_WEBHOOK_ERROR] Failed for order #${order.id}:`, err.message);
-      });
+        message: noteMsg
+      }, order.id).catch(() => {});
     }
 
     return {
@@ -640,42 +695,6 @@ class OrderService {
       should_retry: shouldRetry,
       retry_delay_mins: shouldRetry ? delayMins : null
     };
-  }
-
-  /**
-   * Dispatch signed outbound webhook to the merchant store.
-   * 
-   * @param {string} url 
-   * @param {string|null} secret 
-   * @param {Object} data 
-   * @param {number} orderId 
-   */
-  async _dispatchMerchantWebhook(url, secret, data, orderId) {
-    try {
-      await assertPublicWebhookTarget(url);
-      const payloadString = JSON.stringify(data);
-      const headers = {
-        'Content-Type': 'application/json',
-        'User-Agent': 'Dialyra-Voice-Engine/1.0'
-      };
-
-      if (secret) {
-        const signature = crypto.createHmac('sha256', secret).update(payloadString).digest('hex');
-        headers['X-Dialyra-Signature'] = `sha256=${signature}`;
-      }
-
-      const res = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: payloadString,
-        signal: AbortSignal.timeout(5000)
-      });
-
-      const status = res.ok ? 'sent' : 'failed';
-      await orderRepository.updateMerchantCallbackStatus(orderId, status);
-    } catch (err) {
-      await orderRepository.updateMerchantCallbackStatus(orderId, 'failed');
-    }
   }
 }
 

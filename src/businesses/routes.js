@@ -8,6 +8,7 @@
 const express = require('express');
 const router = express.Router();
 const authService = require('../auth/service');
+const { parseCookieValue } = require('../auth/middleware');
 const businessesService = require('./service');
 const { validateIntParam } = require('../utils/validation');
 
@@ -15,14 +16,19 @@ const { validateIntParam } = require('../utils/validation');
 async function requireUserAuth(req, res, next) {
   try {
     const authHeader = req.headers['authorization'];
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    let token = authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.substring(7).trim()
+      : null;
+    if (!token) {
+      token = parseCookieValue(req.headers['cookie'], 'access_token');
+    }
+    if (!token) {
       return res.status(401).json({
         success: false,
         error: 'UNAUTHORIZED',
-        message: 'Missing or malformed Authorization header. Expected "Bearer <token>".'
+        message: 'Missing authentication token.'
       });
     }
-    const token = authHeader.substring(7).trim();
     const user = await authService.verifyToken(token);
     req.token = token;
     req.user = user;
