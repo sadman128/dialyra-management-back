@@ -144,7 +144,8 @@ class FlowService {
     }
 
     try {
-      const flow = await flowRepository.fetchFlowByIdFromMainEngine(fid, token);
+      const rawFlow = await flowRepository.fetchFlowByIdFromMainEngine(fid, token);
+      const flow = rawFlow?.flow || rawFlow;
       if (flow) {
         if (businessId && flow.business_id != null && Number(flow.business_id) !== Number(businessId)) {
           const err = new Error(`Flow #${fid} not found.`);
@@ -155,6 +156,14 @@ class FlowService {
         return flow;
       }
     } catch (err) {
+      if (err.status === 404 && businessId) {
+        const listed = await this.listFlows(businessId, token).catch(() => ({ items: [] }));
+        const matched = (listed?.items || []).find((f) => Number(f.id) === fid);
+        if (matched) {
+          flowCache.set(cacheKey, { data: matched, expiresAt: Date.now() + FLOW_CACHE_TTL_MS });
+          return matched;
+        }
+      }
       if (err.status || !this._allowOfflineFallback()) throw err;
       // Non-production offline fallback only for connection failures
     }

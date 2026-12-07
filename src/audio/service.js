@@ -7,15 +7,20 @@
  */
 
 const path = require('path');
+const fs = require('fs/promises');
+const os = require('os');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const audioRepository = require('./repository');
 const logService = require('../log/service');
 const { sanitizeId } = require('../utils/validation');
 
-const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3', '.ogg', '.m4a', '.webm']);
+const execFileAsync = promisify(execFile);
+
+const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3']);
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/wav', 'audio/x-wav', 'audio/wave',
-  'audio/mpeg', 'audio/mp3', 'audio/ogg',
-  'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'audio/webm'
+  'audio/mpeg', 'audio/mp3'
 ]);
 
 function hasValidAudioSignature(buf) {
@@ -24,13 +29,73 @@ function hasValidAudioSignature(buf) {
   if (buf.length >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE') return true;
   // MP3: "ID3" tag or MPEG audio frame sync (0xFF 0xE0)
   if (buf.toString('ascii', 0, 3) === 'ID3' || (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)) return true;
-  // OGG: "OggS"
-  if (buf.toString('ascii', 0, 4) === 'OggS') return true;
-  // M4A / MP4: "ftyp" box
-  if (buf.length >= 8 && buf.toString('ascii', 4, 8) === 'ftyp') return true;
-  // WebM / EBML: 0x1A 0x45 0xDF 0xA3
-  if (buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) return true;
   return false;
+}
+
+function isAsteriskReadyWav(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 44) return false;
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') return false;
+  let offset = 12;
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    if (chunkId === 'fmt ' && offset + 24 <= buf.length) {
+      const audioFormat = buf.readUInt16LE(offset + 8);
+      const channels = buf.readUInt16LE(offset + 10);
+      const sampleRate = buf.readUInt32LE(offset + 12);
+      const bitsPerSample = buf.readUInt16LE(offset + 22);
+      return audioFormat === 1 && channels === 1 && sampleRate === 8000 && bitsPerSample === 16;
+    }
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+  return false;
+}
+
+/**
+ * Convert uploaded MP3/WAV buffer to recommended Asterisk WAV spec:
+ * WAV container, pcm_s16le, 8000 Hz, 16-bit, 1 channel (Mono), 128 kbps.
+ */
+async function convertToRecommendedWav(inputBuffer, inputExt, trimStart = null, trimEnd = null) {
+  const tmpDir = os.tmpdir();
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const inPath = path.join(tmpDir, `dialyra_in_${stamp}${inputExt}`);
+  const outPath = path.join(tmpDir, `dialyra_out_${stamp}.wav`);
+
+  const args = ['-y'];
+  if (trimStart !== null && Number.isFinite(trimStart) && trimStart > 0) {
+    args.push('-ss', String(trimStart));
+  }
+  args.push('-i', inPath);
+  if (trimEnd !== null && Number.isFinite(trimEnd) && trimEnd > 0) {
+    if (trimStart !== null && Number.isFinite(trimStart) && trimEnd > trimStart) {
+      args.push('-t', String((trimEnd - trimStart).toFixed(3)));
+    } else if (trimStart === null || trimStart <= 0) {
+      args.push('-to', String(trimEnd));
+    }
+  }
+  args.push(
+    '-map_metadata', '-1',
+    '-fflags', '+bitexact',
+    '-flags:a', '+bitexact',
+    '-acodec', 'pcm_s16le',
+    '-ar', '8000',
+    '-ac', '1',
+    '-f', 'wav',
+    outPath
+  );
+
+  try {
+    await fs.writeFile(inPath, inputBuffer);
+    await execFileAsync('ffmpeg', args, { timeout: 60000 });
+    return await fs.readFile(outPath);
+  } catch (err) {
+    const error = new Error(`Audio conversion failed (ffmpeg): ${err.message}`);
+    error.status = err.code === 'ENOENT' ? 500 : 422;
+    throw error;
+  } finally {
+    await fs.unlink(inPath).catch(() => {});
+    await fs.unlink(outPath).catch(() => {});
+  }
 }
 
 const devAudioAssets = new Map([
@@ -147,10 +212,21 @@ class AudioService {
     const ext = path.extname(safeFilename).toLowerCase();
     const mime = String(file.mimetype || '').toLowerCase();
     if (!ALLOWED_AUDIO_EXTS.has(ext) || (mime && !ALLOWED_AUDIO_MIMES.has(mime)) || !hasValidAudioSignature(file.buffer)) {
-      const err = new Error('Invalid or unsupported audio file. Allowed formats: WAV, MP3, OGG, M4A, WEBM.');
+      const err = new Error('Invalid or unsupported audio file. Only WAV and MP3 files are allowed.');
       err.status = 415;
       throw err;
     }
+
+    const rawStart = fields.trim_start !== undefined ? parseFloat(fields.trim_start) : null;
+    const rawEnd = fields.trim_end !== undefined ? parseFloat(fields.trim_end) : null;
+    const trimStart = rawStart !== null && Number.isFinite(rawStart) && rawStart >= 0 ? rawStart : null;
+    const trimEnd = rawEnd !== null && Number.isFinite(rawEnd) && rawEnd > 0 ? rawEnd : null;
+
+    const needsConvert = ext !== '.wav' || !isAsteriskReadyWav(file.buffer) || trimStart !== null || trimEnd !== null;
+    const outputBuffer = needsConvert
+      ? await convertToRecommendedWav(file.buffer, ext, trimStart, trimEnd)
+      : file.buffer;
+    const wavFilename = safeFilename.replace(/\.[^.]+$/, '') + '.wav';
 
     const category = fields.category || 'ivr_prompt';
     const validCategories = ['ivr_prompt', 'hold_music', 'campaign_audio', 'voicemail'];
@@ -169,11 +245,14 @@ class AudioService {
     formData.append('name', displayName);
     formData.append('type', typeof fields.type === 'string' ? fields.type : 'upload');
 
-    // Create a Blob from the file buffer
-    const blob = new Blob([file.buffer], { type: file.mimetype || 'audio/wav' });
-    formData.append('file', blob, safeFilename);
+    // Create a Blob from the WAV buffer
+    const blob = new Blob([outputBuffer], { type: 'audio/wav' });
+    formData.append('file', blob, wavFilename);
 
     const remote = await audioRepository.uploadAudioAsset(formData, token);
+    if (remote?.id) {
+      await audioRepository.syncToAsterisk(remote.id, token).catch(() => {});
+    }
 
     const result = remote || {
       id: Date.now(),

@@ -39,6 +39,8 @@ class BusinessesService {
       }
     }));
 
+    enriched.sort((a, b) => Number(a.id) - Number(b.id));
+
     return Array.isArray(res) ? enriched : { ...res, items: enriched };
   }
 

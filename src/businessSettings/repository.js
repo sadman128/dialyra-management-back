@@ -507,6 +507,46 @@ class BusinessSettingsRepository {
     }
     return data;
   }
+
+  /**
+   * Generate a per-business Main Engine access token via POST /access-tokens.
+   */
+  async generateMainEngineAccessToken(token, externalBusinessId, name = 'Dialyra Management') {
+    const url = `${MAIN_ENGINE_URL}/access-tokens`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+      },
+      body: JSON.stringify({
+        name,
+        business_id: Number(externalBusinessId),
+        expires_days: 365,
+        scopes: ['calls:originate', 'calls:read']
+      })
+    });
+
+    const data = await safeParseJsonResponse(res);
+    if (!res.ok || !data?.token) {
+      const msg = data && (data.message || data.error) ? (data.message || data.error) : `HTTP ${res.status}`;
+      const err = new Error(`Failed to generate Dialyra token: ${msg}`);
+      err.status = res.status || 502;
+      throw err;
+    }
+    return data.token;
+  }
+
+  /**
+   * Persist dialyra_token in business_settings.
+   */
+  async updateDialyraToken(businessId, dialyraToken) {
+    await db.query(
+      'UPDATE `business_settings` SET `dialyra_token` = ?, `updated_at` = NOW() WHERE `id` = ?',
+      [dialyraToken, businessId]
+    );
+    return dialyraToken;
+  }
 }
 
 module.exports = new BusinessSettingsRepository();

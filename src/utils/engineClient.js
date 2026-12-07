@@ -24,13 +24,14 @@ async function safeParseJsonResponse(res) {
   }
 }
 
-async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60000 } = {}) {
+async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60000, accessToken = null, bearer = true } = {}) {
   const baseUrl = MAIN_ENGINE_URL;
+  const tok = accessToken || INTERNAL_API_KEY;
   const headers = {
     'Content-Type': 'application/json',
-    ...(INTERNAL_API_KEY ? {
-      'Authorization': `Bearer ${INTERNAL_API_KEY}`,
-      'X-Dialyra-Access-Token': INTERNAL_API_KEY
+    ...(tok ? {
+      ...(tok.split('.').length === 3 ? { 'Authorization': bearer ? `Bearer ${tok}` : tok } : {}),
+      'X-Dialyra-Access-Token': tok
     } : {})
   };
 
@@ -53,20 +54,20 @@ async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60
   return data || {};
 }
 
-async function originateCall(payload, timeoutMs = 60000) {
+async function originateCall(payload, timeoutMs = 60000, accessToken = null) {
   try {
-    return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs });
+    return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs, accessToken });
   } catch (err) {
     if (err.status === 404) {
-      return await requestEngine('/call', { method: 'POST', body: payload, timeoutMs });
+      return await requestEngine('/call', { method: 'POST', body: payload, timeoutMs, accessToken });
     }
     throw err;
   }
 }
 
-async function hangupCall(callId, timeoutMs = 15000) {
+async function hangupCall(callId, timeoutMs = 15000, accessToken = null) {
   try {
-    return await requestEngine(`/runtime/calls/${encodeURIComponent(callId)}/hangup`, { method: 'POST', timeoutMs });
+    return await requestEngine(`/runtime/calls/${encodeURIComponent(callId)}/hangup`, { method: 'POST', timeoutMs, accessToken });
   } catch (err) {
     if (err.status === 404) {
       return { status: 'already_ended', call_session_id: callId };
@@ -75,9 +76,9 @@ async function hangupCall(callId, timeoutMs = 15000) {
   }
 }
 
-async function fetchCallHistoryBySession(callSessionId, timeoutMs = 15000) {
+async function fetchCallHistoryBySession(callSessionId, timeoutMs = 15000, accessToken = null) {
   try {
-    return await requestEngine(`/calls/history?call_session_id=${encodeURIComponent(callSessionId)}`, { method: 'GET', timeoutMs });
+    return await requestEngine(`/calls/history?call_session_id=${encodeURIComponent(callSessionId)}`, { method: 'GET', timeoutMs, accessToken, bearer: true });
   } catch (err) {
     if (err.status === 404) return null;
     throw err;

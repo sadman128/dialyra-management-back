@@ -8,6 +8,8 @@
 const crypto = require('crypto');
 const orderRepository = require('./repository');
 const logService = require('../log/service');
+const db = require('../config/database');
+const engineClient = require('../utils/engineClient');
 const { assertPublicWebhookTarget } = require('../utils/urlSecurity');
 
 class OrderService {
@@ -306,6 +308,195 @@ class OrderService {
       queued: true,
       orderId: String(orderId),
       message: 'Order moved to call_queue for calling.'
+    };
+  }
+
+  /**
+   * Update an existing order from an inbound webhook (or create if not yet recorded).
+   */
+  async updateOrderFromWebhook({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId }) {
+    const businessId = business.business_id;
+    const externalOrderId = String(dto.external_order_id);
+    const existing = await orderRepository.findByExternalOrderId(businessId, externalOrderId);
+    if (!existing) {
+      return this.createOrder({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId });
+    }
+
+    await orderRepository.updateOrderWithItemsAndQueue(
+      businessId,
+      existing.id,
+      {
+        customer_name: dto.customer_name,
+        customer_phone: normalizedPhone,
+        delivery_address: dto.delivery_address || null,
+        order_total: dto.order_total || '0.00',
+        resolved_flow_id: resolvedFlowId,
+        order_data: dto
+      },
+      resolvedItems
+    );
+
+    if (existing.call_status === 'deleted') {
+      return this.restoreOrderFromWebhook({ business, existing, normalizedPhone, resolvedFlowId });
+    }
+
+    await logService.logSuccess(
+      `Order #${existing.id} (Vendor #${externalOrderId}) updated via webhook.`,
+      { business_id: businessId, context: { order_id: existing.id, external_order_id: externalOrderId } }
+    );
+
+    return {
+      updated: true,
+      orderId: existing.id,
+      externalOrderId,
+      callStatus: existing.call_status,
+      message: 'Order updated in Dialyra.'
+    };
+  }
+
+  /**
+   * Restore a deleted order to 'queued' (if auto-call is enabled) or 'no_auto_call'.
+   */
+  async restoreOrderFromWebhook({ business, existing, externalOrderId, normalizedPhone, resolvedFlowId }) {
+    const businessId = business.business_id;
+    const order = existing || await orderRepository.findByExternalOrderId(businessId, String(externalOrderId));
+    if (!order) {
+      return { success: true, restored: false, message: 'Order not found for restore.' };
+    }
+
+    const autoCallOn = business.call_enabled === 1 || business.call_enabled === true;
+    const callStatus = autoCallOn ? 'queued' : 'no_auto_call';
+    const callDelayMins = Math.max(0, parseInt(business.call_delay_mins, 10) || 0);
+
+    await orderRepository.restoreOrderAndMaybeQueue(businessId, order.id, {
+      callStatus,
+      enqueueCall: autoCallOn,
+      customerPhone: normalizedPhone || order.customer_phone,
+      flowId: resolvedFlowId || order.resolved_flow_id || business.default_flow_id,
+      callDelayMins
+    });
+
+    await logService.logSuccess(
+      `Order #${order.id} (Vendor #${order.external_order_id}) restored via webhook with status '${callStatus}'.`,
+      { business_id: businessId, context: { order_id: order.id, call_status: callStatus } }
+    );
+
+    return {
+      restored: true,
+      orderId: order.id,
+      externalOrderId: order.external_order_id,
+      callStatus,
+      message: `Order restored with status '${callStatus}'.`
+    };
+  }
+
+  /**
+   * Soft-delete an order ('deleted') and remove it from call_queue via webhook.
+   */
+  async deleteOrderFromWebhook(businessId, externalOrderId) {
+    const res = await orderRepository.softDeleteOrderAndDequeue(businessId, externalOrderId);
+    await logService.logCaution(
+      res
+        ? `Order #${res.orderId} (Vendor #${externalOrderId}) marked 'deleted' and removed from call_queue via webhook.`
+        : `Delete webhook ignored: Vendor Order #${externalOrderId} not found in business #${businessId}.`,
+      { business_id: businessId, context: { external_order_id: String(externalOrderId), deleted: Boolean(res) } }
+    );
+    return {
+      success: true,
+      deleted: Boolean(res),
+      orderId: res?.orderId || null,
+      externalOrderId: String(externalOrderId)
+    };
+  }
+
+  /**
+   * Remove an order from call_queue and set its call_status to 'no_auto_call'.
+   */
+  async removeFromQueue(businessId, orderId) {
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      const err = new Error(`Order #${orderId} not found.`);
+      err.status = 404;
+      throw err;
+    }
+    await orderRepository.removeFromQueue(businessId, orderId);
+    await logService.logSuccess(`Order #${orderId} (${order.external_order_id}) removed from call_queue (marked no_auto_call).`, {
+      business_id: businessId,
+      context: { order_id: orderId, external_order_id: order.external_order_id }
+    });
+    return {
+      success: true,
+      orderId: String(orderId),
+      call_status: 'no_auto_call',
+      message: 'Order removed from call_queue.'
+    };
+  }
+
+  /**
+   * Hang up an active ('calling'/'engaged') call for an order, clear its queue slot, and release capacity.
+   */
+  async hangupOrderCall(businessId, orderId) {
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      const err = new Error(`Order #${orderId} not found.`);
+      err.status = 404;
+      throw err;
+    }
+
+    const [queueRows] = await db.query(
+      'SELECT `id`, `status`, `call_id` FROM `call_queue` WHERE `order_id` = ? AND `business_id` = ? LIMIT 1',
+      [orderId, businessId]
+    );
+    const queueRow = queueRows[0] || null;
+
+    const [bsRows] = await db.query(
+      'SELECT `dialyra_token` FROM `business_settings` WHERE `id` = ? LIMIT 1',
+      [businessId]
+    );
+    const dialyraToken = bsRows?.[0]?.dialyra_token || null;
+
+    if (queueRow?.call_id) {
+      await engineClient.hangupCall(queueRow.call_id, 15000, dialyraToken).catch((err) => {
+        console.warn(`[Orders] Hangup call #${queueRow.call_id} warning: ${err.message}`);
+      });
+    }
+
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+      if (queueRow) {
+        const [delRes] = await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueRow.id]);
+        if (delRes.affectedRows > 0 && queueRow.status === 'engaged') {
+          await conn.query(
+            'UPDATE `engine_capacity` SET `available_calls` = LEAST(`max_concurrent_calls`, `available_calls` + 1) WHERE `id` = 1'
+          );
+        }
+      }
+      await conn.query(
+        `UPDATE \`orders\`
+         SET \`call_status\` = 'failed', \`next_retry_at\` = NULL, \`updated_at\` = NOW()
+         WHERE \`id\` = ? AND \`business_id\` = ? AND \`call_status\` NOT IN ('confirmed', 'cancelled', 'transferred', 'dnc')`,
+        [orderId, businessId]
+      );
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    await logService.logCaution(
+      `Manual hangup triggered for Order #${orderId} (${order.external_order_id})${queueRow?.call_id ? ` [Call #${queueRow.call_id}]` : ''}.`,
+      { business_id: businessId, context: { order_id: orderId, call_id: queueRow?.call_id || null } }
+    );
+
+    return {
+      success: true,
+      orderId: String(orderId),
+      call_id: queueRow?.call_id || null,
+      call_status: 'failed',
+      message: 'Call hung up and slot released.'
     };
   }
 

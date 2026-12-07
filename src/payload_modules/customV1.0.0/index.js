@@ -19,27 +19,34 @@ class CustomV1_0_0_Module {
   }
 
   /**
-   * Parse and translate custom incoming JSON payload into Canonical Order DTO.
+   * Detect entity and action from custom headers or payload.
+   */
+  detectTopic(headers = {}, payload = {}) {
+    const headerEvent = String(headers['x-custom-webhook-event'] || '').toLowerCase().trim();
+    if (headerEvent === 'ping' || (payload && typeof payload === 'object' && payload.ping)) {
+      return { entity: 'ping', action: 'ping' };
+    }
+    const rawEntity = String(payload?.entity || (headerEvent.startsWith('product.') ? 'product' : 'order')).toLowerCase();
+    const entity = rawEntity === 'product' ? 'product' : 'order';
+    const rawAction = String(
+      payload?.action || payload?.event || (headerEvent.includes('.') ? headerEvent.split('.')[1] : headerEvent) || 'create'
+    ).toLowerCase().trim();
+
+    if (rawAction === 'delete' || rawAction === 'deleted') return { entity, action: 'delete' };
+    if (rawAction === 'restore' || rawAction === 'restored') return { entity, action: 'restore' };
+    if (rawAction === 'update' || rawAction === 'updated') return { entity, action: 'update' };
+    return { entity, action: 'create' };
+  }
+
+  /**
+   * Parse and translate custom incoming JSON payload into Canonical Order/Product DTO.
    * 
    * @param {Object|string} rawBody - Parsed or raw JSON body.
    * @param {Object} [headers={}] - Incoming HTTP request headers.
    * @returns {Object} Parse result object.
    */
   parseRequest(rawBody, headers = {}) {
-    // 1. Detect Handshake Ping
-    if (
-      (rawBody && typeof rawBody === 'object' && rawBody.ping) ||
-      headers['x-custom-webhook-event'] === 'ping'
-    ) {
-      return {
-        success: true,
-        isPing: true,
-        webhook_id: (rawBody && rawBody.webhook_id) || 'ping_ok',
-        message: 'Handshake ping recognized.'
-      };
-    }
-
-    // 2. Parse Body if JSON string
+    // 1. Parse Body if JSON string
     let payload = rawBody;
     if (typeof payload === 'string') {
       try {
@@ -54,12 +61,51 @@ class CustomV1_0_0_Module {
       }
     }
 
+    // 2. Detect Topic & Action
+    const { entity, action } = this.detectTopic(headers, payload);
+    if (entity === 'ping') {
+      return {
+        success: true,
+        entity: 'ping',
+        action: 'ping',
+        isPing: true,
+        webhook_id: (payload && payload.webhook_id) || 'ping_ok',
+        message: 'Handshake ping recognized.'
+      };
+    }
+
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return {
         success: false,
         error: 'INVALID_PAYLOAD_BODY',
         field: 'body',
         message: 'The webhook payload must be a non-empty JSON object.'
+      };
+    }
+
+    if (entity === 'product') {
+      const extProdId = payload.external_product_id ?? payload.product_id ?? payload.id;
+      if (extProdId === undefined || extProdId === null || String(extProdId).trim() === '') {
+        return {
+          success: false,
+          error: 'MISSING_PRODUCT_ID',
+          field: 'external_product_id',
+          message: 'Product webhook payload must contain external_product_id or id.'
+        };
+      }
+      return {
+        success: true,
+        entity: 'product',
+        action,
+        isPing: false,
+        data: {
+          external_product_id: String(extProdId).trim(),
+          name: payload.name ? String(payload.name).trim() : `Product #${extProdId}`,
+          sku: payload.sku ? String(payload.sku).trim() : null,
+          price: Number(payload.price ?? 0) || 0,
+          description: payload.description ? String(payload.description) : null,
+          is_active: action !== 'delete'
+        }
       };
     }
 
@@ -191,6 +237,8 @@ class CustomV1_0_0_Module {
 
     return {
       success: true,
+      entity: 'order',
+      action,
       isPing: false,
       data: canonicalDTO
     };

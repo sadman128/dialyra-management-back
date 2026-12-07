@@ -74,6 +74,7 @@ class BusinessSettingsService {
       default_flow_id: Number(raw.default_flow_id || 101),
       callback_url: raw.callback_url || null,
       callback_secret: raw.callback_secret || null,
+      dialyra_token: raw.dialyra_token || null,
       dnc_list: parsedDnc,
       calling_hours: {
         schedule_name: primarySchedule ? primarySchedule.name : (raw.schedule_name || 'Standard Calling Hours'),
@@ -607,6 +608,21 @@ class BusinessSettingsService {
     };
   }
 
+  async regenerateDialyraToken(token, businessId, actor = {}) {
+    const raw = await settingsRepository.getSettings(businessId);
+    const extBizId = raw?.external_business_id || businessId;
+    const newToken = await settingsRepository.generateMainEngineAccessToken(
+      token,
+      extBizId,
+      `Dialyra Biz #${extBizId}`
+    );
+    await settingsRepository.updateDialyraToken(businessId, newToken);
+    await logService.logSuccess(`Main Engine Dialyra access token regenerated for business #${businessId} by ${actor.email || 'vendor'}.`, {
+      business_id: businessId
+    });
+    return { success: true, dialyra_token: newToken };
+  }
+
   /**
    * Change user password via Main Engine.
    * 
@@ -664,8 +680,8 @@ class BusinessSettingsService {
    * @returns {{ allowed: boolean, reason?: string }}
    */
   evaluateSchedule(rawSettings, now = new Date()) {
-    if (!rawSettings || !rawSettings.call_enabled) {
-      return { allowed: false, reason: 'Auto-call is disabled for store' };
+    if (!rawSettings) {
+      return { allowed: false, reason: 'Store settings not found' };
     }
 
     // 24/7 Calling Override: dial anytime regardless of schedule hours
@@ -732,9 +748,6 @@ class BusinessSettingsService {
     const raw = await settingsRepository.getSettings(businessId);
     if (!raw) {
       return { allowed: false, reason: `Business #${businessId} not found` };
-    }
-    if (!raw.call_enabled) {
-      return { allowed: false, reason: 'Auto-call is disabled for store', settings: raw };
     }
 
     const schedules = await settingsRepository.getSchedules(businessId);

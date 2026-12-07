@@ -522,6 +522,202 @@ class OrderRepository {
   }
 
   /**
+   * Remove an order from `call_queue` and mark `orders.call_status = 'no_auto_call'`.
+   * Blocks removal if the call is currently 'engaged'.
+   */
+  async removeFromQueue(businessId, orderId) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [cqRows] = await conn.query(
+        'SELECT id, status FROM `call_queue` WHERE `business_id` = ? AND `order_id` = ? FOR UPDATE',
+        [businessId, orderId]
+      );
+
+      if (cqRows.length > 0 && cqRows[0].status === 'engaged') {
+        const err = new Error('Cannot remove an actively engaged call from queue.');
+        err.status = 409;
+        throw err;
+      }
+
+      await conn.query(
+        'DELETE FROM `call_queue` WHERE `business_id` = ? AND `order_id` = ?',
+        [businessId, orderId]
+      );
+
+      await conn.query(
+        "UPDATE `orders` SET `call_status` = 'no_auto_call', `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?",
+        [businessId, orderId]
+      );
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Update order, replace line items, and sync queued/retry_scheduled call_queue row.
+   */
+  async updateOrderWithItemsAndQueue(businessId, orderId, updateData, resolvedItems = []) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      await conn.query(`
+        UPDATE \`orders\`
+        SET \`customer_name\` = ?,
+            \`customer_phone\` = ?,
+            \`delivery_address\` = ?,
+            \`order_total\` = ?,
+            \`resolved_flow_id\` = ?,
+            \`order_data\` = ?,
+            \`updated_at\` = NOW()
+        WHERE \`business_id\` = ? AND \`id\` = ?
+      `, [
+        updateData.customer_name,
+        updateData.customer_phone,
+        updateData.delivery_address || null,
+        updateData.order_total || '0.00',
+        updateData.resolved_flow_id,
+        JSON.stringify(updateData.order_data || {}),
+        businessId,
+        orderId
+      ]);
+
+      await conn.query('DELETE FROM `order_items` WHERE `order_id` = ?', [orderId]);
+      if (resolvedItems.length > 0) {
+        const itemValues = resolvedItems.map((it) => [
+          orderId,
+          it.product_id || null,
+          it.product_name,
+          it.unit_price,
+          it.quantity,
+          it.subtotal
+        ]);
+        await conn.query(`
+          INSERT INTO \`order_items\` (
+            \`order_id\`, \`product_id\`,
+            \`product_name\`, \`unit_price\`, \`quantity\`, \`subtotal\`
+          ) VALUES ?
+        `, [itemValues]);
+      }
+
+      await conn.query(`
+        UPDATE \`call_queue\`
+        SET \`customer_phone\` = ?,
+            \`flow_id\` = ?,
+            \`updated_at\` = NOW()
+        WHERE \`business_id\` = ? AND \`order_id\` = ? AND \`status\` IN ('queued', 'retry_scheduled')
+      `, [updateData.customer_phone, updateData.resolved_flow_id, businessId, orderId]);
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Soft-delete an order ('deleted') and remove it from call_queue (releasing engaged capacity if needed).
+   */
+  async softDeleteOrderAndDequeue(businessId, externalOrderId) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      const [orderRows] = await conn.query(
+        'SELECT `id` FROM `orders` WHERE `business_id` = ? AND `external_order_id` = ? LIMIT 1',
+        [businessId, String(externalOrderId)]
+      );
+      if (orderRows.length === 0) {
+        await conn.commit();
+        return null;
+      }
+      const orderId = orderRows[0].id;
+
+      const [cqRows] = await conn.query(
+        'SELECT `id`, `status` FROM `call_queue` WHERE `business_id` = ? AND `order_id` = ? FOR UPDATE',
+        [businessId, orderId]
+      );
+      const wasEngaged = cqRows.length > 0 && cqRows[0].status === 'engaged';
+
+      await conn.query(
+        'DELETE FROM `call_queue` WHERE `business_id` = ? AND `order_id` = ?',
+        [businessId, orderId]
+      );
+
+      if (wasEngaged) {
+        await conn.query(`
+          UPDATE \`engine_capacity\`
+          SET \`available_calls\` = LEAST(\`max_concurrent_calls\`, \`available_calls\` + 1)
+          WHERE \`id\` = 1
+        `);
+      }
+
+      await conn.query(
+        "UPDATE `orders` SET `call_status` = 'deleted', `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?",
+        [businessId, orderId]
+      );
+
+      await conn.commit();
+      return { orderId };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
+   * Restore a deleted order to 'queued' (and enqueue) or 'no_auto_call' / 'dnc'.
+   */
+  async restoreOrderAndMaybeQueue(businessId, orderId, { callStatus, enqueueCall, customerPhone, flowId, callDelayMins = 0 }) {
+    const conn = await db.getConnection();
+    try {
+      await conn.beginTransaction();
+
+      await conn.query(
+        'UPDATE `orders` SET `call_status` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?',
+        [callStatus, businessId, orderId]
+      );
+
+      if (enqueueCall) {
+        const delayMins = Math.max(0, parseInt(callDelayMins, 10) || 0);
+        await conn.query(`
+          INSERT INTO \`call_queue\` (
+            \`business_id\`, \`order_id\`, \`customer_phone\`, \`flow_id\`,
+            \`call_id\`, \`db_time\`, \`status\`, \`attempt_count\`, \`next_attempt_at\`
+          ) VALUES (?, ?, ?, ?, NULL, NULL, 'queued', 0, DATE_ADD(NOW(), INTERVAL ? MINUTE))
+          ON DUPLICATE KEY UPDATE
+            \`status\` = 'queued',
+            \`call_id\` = NULL,
+            \`db_time\` = NULL,
+            \`attempt_count\` = 0,
+            \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE)
+        `, [businessId, orderId, customerPhone, flowId, delayMins, delayMins]);
+      }
+
+      await conn.commit();
+      return true;
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  /**
    * Update merchant outbound webhook delivery status on order.
    * 
    * @param {number} orderId 

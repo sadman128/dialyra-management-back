@@ -40,7 +40,8 @@ async function up(conn) {
 
   // 2. orders `'dnc'` and `'no_auto_call'` enum support
   await conn.query(
-    "ALTER TABLE `orders` MODIFY COLUMN `call_status` enum('pending','queued','calling','retry_scheduled','confirmed','cancelled','transferred','failed','dnc','no_auto_call') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending'"
+    "ALTER TABLE `orders` MODIFY COLUMN `call_status` enum('pending','queued','calling','retry_scheduled','confirmed','cancelled','transferred','failed','dnc','no_auto_call','deleted') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending'",
+    "ALTER TABLE `business_settings` ADD COLUMN IF NOT EXISTS `dialyra_token` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL"
   );
 
   // 3. call_queue runtime semaphore columns

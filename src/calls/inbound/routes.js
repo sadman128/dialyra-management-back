@@ -37,6 +37,8 @@ const inFlightOrders = new Set();
 async function handleInboundWebhook(req, res) {
   const { business_code, platform_tag } = req.params;
   req.platform_tag = platform_tag || null;
+  const topic = req.headers['x-wc-webhook-topic'] || req.headers['x-shopify-topic'] || req.headers['x-webhook-topic'] || req.body?.event || req.body?.topic || 'unknown';
+  console.log(`[INBOUND] ${req.method} ${req.originalUrl} | platform=${platform_tag || 'auto'} | business_code=${business_code} | topic=${topic}`, JSON.stringify(req.body || {}));
 
   // ---------------------------------------------------------------------------
   // 🔒 STEP 1: STRICT SECURITY GATE - Validate Business Secret Code in Database
@@ -152,137 +154,133 @@ async function handleInboundWebhook(req, res) {
     }
 
     const dto = parseResult.data;
+    const entity = parseResult.entity || 'order';
+    const action = parseResult.action || 'create';
 
-    // -------------------------------------------------------------------------
-    // STEP 5: Determinator Check: HAVE WE GOT ALL THE REQUIRED FIELDS?
-    // Universal verification across all e-commerce platforms (WooCommerce, Shopify, etc.)
-    // -------------------------------------------------------------------------
-    const requiredCheck = determinatorValidator.validateCanonicalOrder(dto);
-    if (!requiredCheck.isValid) {
-      await logService.logError(`Inbound order missing required field for store '${business.domain}': ${requiredCheck.message} (Field: ${requiredCheck.field})`, {
-        business_id: business.business_id,
-        context: {
-          field: requiredCheck.field,
-          error: requiredCheck.error,
-          message: requiredCheck.message
-        }
-      });
-
+    // Validate required identifier before acknowledging
+    const externalId = entity === 'product' ? dto?.external_product_id : dto?.external_order_id;
+    if (!externalId) {
       return res.status(400).json({
         success: false,
-        error: requiredCheck.error,
-        field: requiredCheck.field || null,
-        message: requiredCheck.message
+        error: entity === 'product' ? 'MISSING_PRODUCT_ID' : 'MISSING_ORDER_ID',
+        field: entity === 'product' ? 'external_product_id' : 'external_order_id',
+        message: `${entity} ${action} webhook requires ${entity === 'product' ? 'external_product_id' : 'external_order_id'}.`
       });
     }
 
-    // In-Flight Concurrency Guard: Drop simultaneous webhook retries while order is processing
-    const inFlightKey = `${business.business_id}:${dto.external_order_id}`;
+    // For order create/update, validate canonical order fields synchronously before 200 ACK
+    if (entity === 'order' && action !== 'delete') {
+      const requiredCheck = determinatorValidator.validateCanonicalOrder(dto);
+      if (!requiredCheck.isValid) {
+        await logService.logError(`Inbound order missing required field for store '${business.domain}': ${requiredCheck.message} (Field: ${requiredCheck.field})`, {
+          business_id: business.business_id,
+          context: {
+            field: requiredCheck.field,
+            error: requiredCheck.error,
+            message: requiredCheck.message
+          }
+        });
+
+        return res.status(400).json({
+          success: false,
+          error: requiredCheck.error,
+          field: requiredCheck.field || null,
+          message: requiredCheck.message
+        });
+      }
+    }
+
+    // Universal In-Flight Deduplication for ALL order & product actions
+    const inFlightKey = `${business.business_id}:${entity}:${action}:${externalId}`;
     if (inFlightOrders.has(inFlightKey)) {
       return res.status(200).json({
-        code: 'order_received',
+        code: `${entity}_received`,
         status: 'already_processing',
-        order_id: String(dto.external_order_id),
-        note: 'Order is currently being processed.'
+        entity,
+        action,
+        id: String(externalId),
+        note: `${entity} ${action} is currently being processed.`
       });
     }
 
     inFlightOrders.add(inFlightKey);
-    try {
-      const normalizedPhone = normalizePhone(dto.customer_phone, business.default_country_code || '+880');
 
-      // -------------------------------------------------------------------------
-      // STEP 5: Product Validation (Strict Catalog Verification)
-      // -------------------------------------------------------------------------
-      // Check if every line item's external product ID exists in the store's database
-      const productCheck = await productService.validateAndResolveProducts(business.business_id, dto.items);
+    // Acknowledge 200 immediately so webhook caller does not wait or retry
+    res.status(200).json({
+      code: `${entity}_${action === 'delete' ? 'deleted' : action === 'restore' ? 'restored' : action === 'update' ? 'updated' : 'received'}`,
+      status: 'accepted',
+      entity,
+      action,
+      id: String(externalId),
+      message: `${entity} ${action} accepted for processing.`
+    });
 
-      if (!productCheck.isValid) {
-        // productService already logged the detailed error to `log` table
-        return res.status(400).json({
-          success: false,
-          error: productCheck.error,
-          message: productCheck.message,
-          missing_product_ids: productCheck.missingProductIds || []
+    // Process asynchronously in background
+    setImmediate(async () => {
+      try {
+        if (entity === 'product') {
+          if (action === 'delete') {
+            await productService.setProductActiveFromWebhook(business.business_id, dto.external_product_id, false);
+          } else if (action === 'restore') {
+            await productService.setProductActiveFromWebhook(business.business_id, dto.external_product_id, true);
+          } else {
+            await productService.upsertProductFromWebhook(business.business_id, dto);
+          }
+          return;
+        }
+
+        if (action === 'delete') {
+          await orderService.deleteOrderFromWebhook(business.business_id, dto.external_order_id);
+          return;
+        }
+
+        if (action === 'restore') {
+          await orderService.restoreOrderFromWebhook({
+            business,
+            externalOrderId: dto.external_order_id,
+            normalizedPhone: dto.customer_phone ? normalizePhone(dto.customer_phone, business.default_country_code || '+880') : null
+          });
+          return;
+        }
+
+        const normalizedPhone = normalizePhone(dto.customer_phone, business.default_country_code || '+880');
+        const productCheck = await productService.validateAndResolveProducts(business.business_id, dto.items);
+        if (!productCheck.isValid) return;
+
+        const flowDecision = await flowService.determineFlowForOrder({
+          businessId: business.business_id,
+          resolvedItems: productCheck.resolvedItems,
+          defaultFlowId: business.default_flow_id
         });
+        const resolvedFlowId = flowDecision.flowId;
+
+        if (action === 'update') {
+          await orderService.updateOrderFromWebhook({
+            business,
+            dto,
+            resolvedItems: productCheck.resolvedItems,
+            normalizedPhone,
+            resolvedFlowId
+          });
+        } else {
+          await orderService.createOrder({
+            business,
+            dto,
+            resolvedItems: productCheck.resolvedItems,
+            normalizedPhone,
+            resolvedFlowId
+          });
+        }
+      } catch (asyncErr) {
+        await logService.logError(`Async webhook processing failed for ${entity}:${action} #${externalId}: ${asyncErr.message}`, {
+          business_id: business.business_id,
+          context: { entity, action, external_id: String(externalId), error: asyncErr.message }
+        }).catch(() => {});
+      } finally {
+        inFlightOrders.delete(inFlightKey);
       }
-
-      // -------------------------------------------------------------------------
-      // STEP 6: Flow Determination (Search product_flow_list, fallback to default)
-      // -------------------------------------------------------------------------
-      const flowDecision = await flowService.determineFlowForOrder({
-        businessId: business.business_id,
-        resolvedItems: productCheck.resolvedItems,
-        defaultFlowId: business.default_flow_id
-      });
-      const resolvedFlowId = flowDecision.flowId;
-      const assignedFromProductFlow = flowDecision.assignedFrom === 'product_flow_list';
-
-      // -------------------------------------------------------------------------
-      // STEP 7: Order Creation & Database Persistence (Atomic Transaction)
-      // -------------------------------------------------------------------------
-      const orderResult = await orderService.createOrder({
-        business,
-        dto,
-        resolvedItems: productCheck.resolvedItems,
-        normalizedPhone,
-        resolvedFlowId
-      });
-
-      // -------------------------------------------------------------------------
-      // Scenario C: Duplicate Order Detected
-      // -------------------------------------------------------------------------
-      if (orderResult.alreadyExists) {
-        return res.status(200).json({
-          code: 'order_received',
-          status: 'already_recorded',
-          order_id: String(dto.external_order_id),
-          db_order_id: orderResult.orderId,
-          note: 'Order already recorded in Dialyra.'
-        });
-      }
-
-      // -------------------------------------------------------------------------
-      // Scenario D: Successful Order Creation Terminal Summary Box
-      // -------------------------------------------------------------------------
-      console.log('\n========================================================');
-      console.log(`📦 [ORDER CREATED SUCCESSFULLY IN DATABASE]`);
-      console.log(`📦 Store Domain       : ${business.domain} (ID #${business.business_id})`);
-      console.log(`📦 Dialyra Order ID   : #${orderResult.orderId}`);
-      console.log(`📦 Vendor Order #     : ${dto.external_order_id}`);
-      console.log(`📦 Customer Name      : ${dto.customer_name}`);
-      console.log(`📦 Customer Phone     : ${normalizedPhone} (Raw: ${dto.customer_phone})`);
-      console.log(`📦 Delivery Address   : ${dto.delivery_address || 'N/A'}`);
-      console.log(`📦 Assigned IVR Flow  : Flow #${resolvedFlowId} ${assignedFromProductFlow ? '[Mapped in product_flow_list]' : '[Store Default Flow]'}`);
-      console.log(`📦 Call Queue Status  : ${(orderResult.callStatus || 'pending').toUpperCase()} ${orderResult.queued ? '(Enqueued in call_queue)' : '(Auto-call disabled)'}`);
-      console.log(`📦 Order Total        : ৳ ${dto.order_total} ${dto.currency} [Vendor Value]`);
-      console.log(`📦 Line Items (${productCheck.resolvedItems.length})      :`);
-      productCheck.resolvedItems.forEach((item, idx) => {
-        console.log(`📦   ${idx + 1}. [DB ID: ${item.product_id} | Ext ID: ${item.external_product_id}] ${item.product_name} x ${item.quantity} = ৳ ${item.subtotal} (Catalog Price: ৳${item.unit_price})`);
-      });
-      console.log('========================================================\n');
-
-      // -------------------------------------------------------------------------
-      // STEP 8: HTTP 200 OK Response (Only after successful DB order creation)
-      // -------------------------------------------------------------------------
-      return res.status(200).json({
-        code: 'order_created',
-        status: 'created',
-        order_id: String(dto.external_order_id),
-        db_order_id: orderResult.orderId,
-        business_id: business.business_id,
-        customer_name: dto.customer_name,
-        customer_phone: normalizedPhone,
-        order_total: dto.order_total,
-        items_count: productCheck.resolvedItems.length,
-        resolved_flow_id: resolvedFlowId,
-        call_status: orderResult.callStatus || 'pending',
-        queued: Boolean(orderResult.queued),
-        message: 'Order successfully created and recorded in Dialyra.'
-      });
-    } finally {
-      inFlightOrders.delete(inFlightKey);
-    }
+    });
+    return;
 
   } catch (err) {
     console.error(`\n❌ [WEBHOOK ERROR] Processing failure: ${err.message}\n`, err.stack);

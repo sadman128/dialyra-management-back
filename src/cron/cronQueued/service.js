@@ -36,6 +36,12 @@ class CronQueuedService {
       }
       if (!schedule.allowed) {
         summary.skippedSchedule++;
+        const msg = `[QueuedCron] Skipped Order #${item.order_id} (Business #${item.business_id}): schedule closed (${schedule.reason || 'outside hours'}).`;
+        console.warn(msg);
+        await logService.logCaution(msg, {
+          business_id: item.business_id,
+          context: { queue_id: item.queue_id, order_id: item.order_id, reason: schedule.reason }
+        }).catch(() => {});
         continue;
       }
 
@@ -43,6 +49,12 @@ class CronQueuedService {
       const claim = await cronQueuedRepo.claimAndReserveSlot(item.queue_id, item.business_id);
       if (!claim.acquired) {
         summary.skippedCapacity++;
+        const msg = `[QueuedCron] Skipped Order #${item.order_id} (Business #${item.business_id}): ${claim.reason || 'CAPACITY_FULL'}.`;
+        console.warn(msg);
+        await logService.logCaution(msg, {
+          business_id: item.business_id,
+          context: { queue_id: item.queue_id, order_id: item.order_id, reason: claim.reason }
+        }).catch(() => {});
         if (claim.reason === 'ENGINE_CAPACITY_FULL') {
           break; // Global engine capacity exhausted; remaining items cannot be placed right now
         }
@@ -72,12 +84,15 @@ class CronQueuedService {
         }
       };
 
-      const dispatchPromise = cronQueuedRepo.originateCall(payload, 60000)
+      console.log(`[QueuedCron] Originating call for Order #${item.order_id} (${item.customer_phone}, Flow #${payload.flow_id}, hasToken=${Boolean(item.dialyra_token)})`);
+      const dispatchPromise = cronQueuedRepo.originateCall(payload, 60000, item.dialyra_token || null)
         .then(async (ack) => {
           const callId = ack.call_session_id || ack.call_id || fallbackSessionId;
           await cronQueuedRepo.saveEngagedCallId(item.queue_id, item.order_id, callId);
+          const okMsg = `[QueuedCron] Dispatched first call for Order #${item.order_id} (${item.external_order_id}) -> Call ID #${callId}.`;
+          console.log(okMsg);
           await logService.logSuccess(
-            `[QueuedCron] Dispatched first call for Order #${item.order_id} (${item.external_order_id}) -> Call ID #${callId}.`,
+            okMsg,
             {
               business_id: item.business_id,
               context: { queue_id: item.queue_id, order_id: item.order_id, call_id: callId }
@@ -86,11 +101,13 @@ class CronQueuedService {
         })
         .catch(async (err) => {
           await cronQueuedRepo.rollbackQueuedCall(item.queue_id).catch(() => {});
+          const errMsg = `[QueuedCron] Main Engine origination failed for Order #${item.order_id} (HTTP ${err.status || 'ERR'}): ${err.message}. Rolled back to queued.`;
+          console.error(errMsg, err.data || '');
           await logService.logError(
-            `[QueuedCron] Main Engine origination failed for Order #${item.order_id}: ${err.message}. Rolled back to queued.`,
+            errMsg,
             {
               business_id: item.business_id,
-              context: { queue_id: item.queue_id, order_id: item.order_id, error: err.message }
+              context: { queue_id: item.queue_id, order_id: item.order_id, status: err.status, error: err.message, data: err.data }
             }
           );
         })

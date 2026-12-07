@@ -84,6 +84,17 @@ class AudioRepository {
   }
 
   /**
+   * Mark uploaded audio asset as synced for Asterisk playback.
+   * Proxies to POST /audio-assets/:id/sync-to-asterisk.
+   */
+  async syncToAsterisk(id, token) {
+    return this._request(`/audio-assets/${id}/sync-to-asterisk`, {
+      method: 'POST',
+      token
+    });
+  }
+
+  /**
    * Delete audio asset from Main Engine.
    * Proxies to DELETE /audio-assets/:id.
    */

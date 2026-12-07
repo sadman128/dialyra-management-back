@@ -185,6 +185,21 @@ router.put('/profile', async (req, res) => {
   }
 });
 
+// POST /api/v1/business-settings/regenerate-dialyra-token - Generate & save per-business Main Engine token
+router.post('/regenerate-dialyra-token', async (req, res) => {
+  try {
+    const token = req.headers['authorization']?.replace(/^Bearer\s+/i, '');
+    const result = await settingsService.regenerateDialyraToken(token, req.businessId, req.user);
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: 'DIALYRA_TOKEN_REGENERATION_FAILED',
+      message: err.message
+    });
+  }
+});
+
 // POST /api/v1/business-settings/change-password - Change user password via Main Engine
 router.post('/change-password', async (req, res) => {
   try {

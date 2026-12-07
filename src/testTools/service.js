@@ -14,8 +14,7 @@
 
 const testToolsRepository = require('./repository');
 const logService = require('../log/service');
-const flowService = require('../flows/service');
-const sipTrunkService = require('../sipTrunks/service');
+const db = require('../config/database');
 const { sanitizeId } = require('../utils/validation');
 
 class TestToolsService {
@@ -98,46 +97,31 @@ class TestToolsService {
         err.status = 400;
         throw err;
       }
-      await flowService.getFlow(parsedFlowId, bizId, token);
       fid = parsedFlowId;
     }
 
-    let trunkId = 1;
-    if (params.sip_trunk_id !== undefined && params.sip_trunk_id !== null && String(params.sip_trunk_id).trim() !== '') {
-      const parsedTrunkId = sanitizeId(params.sip_trunk_id);
-      if (!parsedTrunkId) {
-        const err = new Error('sip_trunk_id must be a positive integer.');
-        err.status = 400;
-        throw err;
-      }
-      await sipTrunkService.getTrunk(token, parsedTrunkId, bizId);
-      trunkId = parsedTrunkId;
-    }
-
     const customerName = (typeof params.customer_name === 'string' && params.customer_name.trim()) ? params.customer_name.trim() : (actor.full_name || 'Store Tester');
-    const orderId = (typeof params.order_id === 'string' && params.order_id.trim()) ? params.order_id.trim() : `TEST-${Date.now().toString().slice(-4)}`;
-    const orderTotal = (typeof params.order_total === 'string' || typeof params.order_total === 'number') ? String(params.order_total) : '1,500 BDT';
+    const orderTotal = (typeof params.order_total === 'string' || typeof params.order_total === 'number') ? String(params.order_total) : '1500';
+
+    const [bsRows] = await db.query(
+      'SELECT `dialyra_token` FROM `business_settings` WHERE `external_business_id` = ? OR `id` = ? LIMIT 1',
+      [bizId, bizId]
+    );
+    const accessToken = bsRows?.[0]?.dialyra_token || token;
 
     const callPayload = {
       phone: normalizedPhone,
-      business_id: bizId,
       flow_id: fid,
-      sip_trunk_id: trunkId,
-      variables: {
-        customer_name: customerName,
-        order_id: orderId,
-        order_total: orderTotal,
-        is_test_call: true,
-        caller: actor.email || 'tester'
-      }
+      customer_name: customerName,
+      order_total: orderTotal,
     };
 
     try {
-      const result = await testToolsRepository.originateCall(token, callPayload);
+      const result = await testToolsRepository.originateCall(accessToken, callPayload);
 
       await logService.logSuccess(`Test call dispatched to ${normalizedPhone} (Flow #${fid}) by ${actor.email || 'vendor'}.`, {
         business_id: bizId,
-        context: { phone: normalizedPhone, flow_id: fid, order_id: orderId }
+        context: { phone: normalizedPhone, flow_id: fid }
       });
 
       return {
@@ -147,46 +131,17 @@ class TestToolsService {
         phone: normalizedPhone,
         flow_id: fid,
         customer_name: customerName,
-        order_id: orderId,
         telemetry: [
           `1. Validating phone normalization (${normalizedPhone}) — PASS`,
-          `2. Authenticated Asterisk PJSIP Trunk #${trunkId} — CONNECTED`,
-          `3. Dialing recipient handset... [SIP INVITE sent]`,
-          `4. Dispatched to Main Engine runtime (Flow #${fid})`
+          `2. Dialing recipient handset... [SIP INVITE sent]`,
+          `3. Dispatched to Main Engine runtime (Flow #${fid})`
         ]
       };
     } catch (err) {
-      // Offline dev mode fallback only outside production
-      if (process.env.NODE_ENV !== 'production' && !err.status && err.message && (err.message.includes('ECONNREFUSED') || err.message.includes('fetch failed'))) {
-        await logService.logCaution(`Main Engine offline for test call (${err.message}). Simulating local test origination.`, {
-          business_id: bizId,
-          context: { phone: normalizedPhone, flow_id: fid }
-        });
-
-        const fakeCallId = `test_sim_${Date.now()}`;
-        return {
-          success: true,
-          status: 'initiated',
-          call_id: fakeCallId,
-          phone: normalizedPhone,
-          flow_id: fid,
-          customer_name: customerName,
-          order_id: orderId,
-          _dev_mode: true,
-          telemetry: [
-            `1. Validating phone normalization (${normalizedPhone}) — PASS`,
-            `2. Selecting PJSIP Trunk #${trunkId} — CONNECTED (Dev Fallback)`,
-            `3. Originating Asterisk channel to handset... [Simulated Ringing]`,
-            `4. IVR Flow #${fid} queued for voice playback to ${customerName}`
-          ]
-        };
-      }
-
-      await logService.logCaution(`Test call origination failed for ${normalizedPhone}: ${err.message}`, {
-        business_id: businessId,
-        context: { phone: normalizedPhone, error: err.message }
+      await logService.logError(`Test call failed for ${normalizedPhone} (Flow #${fid}): ${err.message}`, {
+        business_id: bizId,
+        context: { phone: normalizedPhone, flow_id: fid }
       });
-
       throw err;
     }
   }

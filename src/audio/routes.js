@@ -13,10 +13,10 @@ const audioService = require('./service');
 const { authenticate, requireBusinessContext } = require('../auth/middleware');
 const { sanitizeId } = require('../utils/validation');
 
-// In-memory Multer storage for audio files (max 20MB per Main Engine specification)
+// In-memory Multer storage for audio files (accept up to 50MB; backend converts/downsamples to 8kHz mono WAV)
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 }
+  limits: { fileSize: 50 * 1024 * 1024 }
 });
 
 // Apply JWT authentication and active business context to ALL audio endpoints including /:id/stream

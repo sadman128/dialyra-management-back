@@ -76,7 +76,7 @@ describe('Phase 1.6: Isolated Service Logic Unit Tests (Mocked Repos & Engine)',
     mock.method(billingRepo, 'fetchMyCredits', async () => {
       throw new Error('fetch failed ECONNREFUSED');
     });
-    const fallback = await billingService.getBalance('tok', { id: 1 }, 1);
+    const fallback = await billingService.getBalance('tok', { id: 1 }, 1, true);
     assert.equal(fallback.billing_account._dev_fallback, true);
   });
 
@@ -99,9 +99,14 @@ describe('Phase 1.6: Isolated Service Logic Unit Tests (Mocked Repos & Engine)',
     assert.equal(def.flowId, 101);
 
     // Dynamic DTMF resolution (Flow #12 uses 9=confirm, 0=cancel)
+    mock.method(flowService, 'getFlowNodes', async () => []);
+    mock.method(flowRepo, 'fetchFlowByIdFromMainEngine', async () => ({
+      id: 12,
+      dtmf_map: { '9': 'confirmed', '0': 'cancelled' }
+    }));
     assert.equal((await flowService.resolveDtmfIntent(12, '9')).outcome, 'confirmed');
     assert.equal((await flowService.resolveDtmfIntent(12, '0')).outcome, 'cancelled');
-    assert.equal((await flowService.resolveDtmfIntent(12, '1')).outcome, 'unrecognized_1');
+    assert.equal((await flowService.resolveDtmfIntent(12, '7')).outcome, 'unrecognized_7');
     assert.equal((await flowService.resolveDtmfIntent(101, '')).outcome, 'no_input');
 
     // Explicit dtmf_map override
@@ -120,13 +125,21 @@ describe('Phase 1.6: Isolated Service Logic Unit Tests (Mocked Repos & Engine)',
     mock.method(productRepo, 'findByExternalIds', async () => [
       { id: 1, external_product_id: '101', name: 'Master Jacket', price: '1500.00' }
     ]);
+    let asyncInserted = [];
+    mock.method(productRepo, 'insertMissingProductsBatch', async (_bizId, items) => {
+      asyncInserted = items;
+    });
 
     const missing = await productService.validateAndResolveProducts(1, [
       { product_id: '101', quantity: 1 },
-      { product_id: '999', quantity: 1 }
+      { product_id: '999', name: 'New Item', price: '250.00', quantity: 1 }
     ]);
-    assert.equal(missing.isValid, false);
-    assert.equal(missing.error, 'PRODUCT_NOT_FOUND');
+    assert.equal(missing.isValid, true);
+    assert.equal(missing.resolvedItems.length, 2);
+    assert.equal(missing.resolvedItems[1].external_product_id, '999');
+    await new Promise((r) => setImmediate(r));
+    assert.equal(asyncInserted.length, 1);
+    assert.equal(asyncInserted[0].external_product_id, '999');
 
     const valid = await productService.validateAndResolveProducts(1, [
       { product_id: '101', quantity: 3, price: '1.00' } // Attempted price tampering to 1.00

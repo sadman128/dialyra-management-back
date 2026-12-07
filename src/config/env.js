@@ -38,11 +38,6 @@ function validateEnv(env = process.env) {
       }
     }
 
-    const accessTok = env.DIALYRA_ACCESS_TOKEN || env.DIALYRA_API_KEY || '';
-    if (!accessTok || accessTok === 'tok_calls_originate_local_dev') {
-      throw new Error('Production deployment requires a real DIALYRA_ACCESS_TOKEN (dev placeholder forbidden).');
-    }
-
     if (!env.DIALYRA_CALLBACK_SECRET || !String(env.DIALYRA_CALLBACK_SECRET).trim()) {
       throw new Error('Production deployment requires DIALYRA_CALLBACK_SECRET for signed post-call callbacks.');
     }

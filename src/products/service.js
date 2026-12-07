@@ -100,48 +100,44 @@ class ProductService {
       dbProductMap.set(String(prod.external_product_id), prod);
     });
 
-    // 3. Strict Check: Identify missing products
-    const missingProductIds = uniqueExternalIds.filter(extId => !dbProductMap.has(extId));
-
-    if (missingProductIds.length > 0) {
-      const logMsg = `Product validation rejected: ${dbProducts.length} of ${uniqueExternalIds.length} products found in database. Missing Product IDs: [${missingProductIds.join(', ')}].`;
-      await logService.logError(logMsg, {
-        business_id: businessId,
-        context: {
-          requested_external_ids: uniqueExternalIds,
-          found_count: dbProducts.length,
-          missing_product_ids: missingProductIds
-        }
-      });
-
-      return {
-        isValid: false,
-        error: 'PRODUCT_NOT_FOUND',
-        message: `Validation failed: Product ID(s) [${missingProductIds.join(', ')}] do not exist in the store catalog.`,
-        missingProductIds,
-        foundCount: dbProducts.length,
-        totalRequested: uniqueExternalIds.length
-      };
+    // 3. Identify missing products and create them asynchronously (non-blocking)
+    const missingItems = [];
+    const seenMissing = new Set();
+    for (const item of items) {
+      const extId = item.product_id !== undefined && item.product_id !== null ? String(item.product_id).trim() : null;
+      if (extId && !dbProductMap.has(extId) && !seenMissing.has(extId)) {
+        seenMissing.add(extId);
+        missingItems.push({
+          external_product_id: extId,
+          name: item.name || `Product #${extId}`,
+          sku: item.sku || null,
+          price: Number(item.price || 0)
+        });
+      }
     }
 
-    // 4. Map and resolve line items with our DB product master records
-    // User Invariant: Unit price and subtotal are strictly as saved in our products table.
-    // (Only the final overall order total is taken from the vendor's total value).
+    if (missingItems.length > 0) {
+      this.ensureMissingProductsAsync(businessId, missingItems);
+    }
+
+    // 4. Map and resolve line items (use DB master record when present, fallback to order item)
     const resolvedItems = items.map(item => {
-      const extId = String(item.product_id).trim();
-      const dbProduct = dbProductMap.get(extId);
+      const extId = item.product_id !== undefined && item.product_id !== null ? String(item.product_id).trim() : null;
+      const dbProduct = extId ? dbProductMap.get(extId) : null;
 
       const quantity = Math.max(1, parseInt(item.quantity, 10) || 1);
-      const unitPrice = Number(Number(dbProduct.price).toFixed(2));
+      const unitPrice = dbProduct
+        ? Number(Number(dbProduct.price).toFixed(2))
+        : Number(Number(item.price || 0).toFixed(2));
       const subtotal = Number((unitPrice * quantity).toFixed(2));
 
       return {
-        product_id: dbProduct.id,                           // Internal DB product ID
-        external_product_id: dbProduct.external_product_id, // Vendor's external product ID
-        product_name: dbProduct.name,                       // Master catalog product name
-        unit_price: unitPrice,                              // Unit price saved in product table
-        quantity: quantity,                                 // Quantity ordered
-        subtotal: subtotal                                  // Subtotal calculated from product table price
+        product_id: dbProduct ? dbProduct.id : null,
+        external_product_id: dbProduct ? dbProduct.external_product_id : extId,
+        product_name: dbProduct ? dbProduct.name : (item.name || `Product #${extId || 'item'}`),
+        unit_price: unitPrice,
+        quantity: quantity,
+        subtotal: subtotal
       };
     });
 
@@ -150,6 +146,51 @@ class ProductService {
       resolvedItems,
       matchedProducts: dbProducts
     };
+  }
+
+  /**
+   * Fire-and-forget async creation of missing products discovered during order ingestion.
+   */
+  ensureMissingProductsAsync(businessId, missingItems = []) {
+    if (!missingItems || missingItems.length === 0) return;
+    setImmediate(async () => {
+      try {
+        await productRepository.insertMissingProductsBatch(businessId, missingItems);
+        await logService.logSuccess(
+          `Auto-created ${missingItems.length} missing product(s) asynchronously for business #${businessId}.`,
+          { business_id: businessId, context: { external_product_ids: missingItems.map((m) => m.external_product_id) } }
+        );
+      } catch (err) {
+        await logService.logError(
+          `Async product auto-creation failed for business #${businessId}: ${err.message}`,
+          { business_id: businessId, context: { error: err.message } }
+        ).catch(() => {});
+      }
+    });
+  }
+
+  /**
+   * Handle inbound product.created / product.updated webhook.
+   */
+  async upsertProductFromWebhook(businessId, productDto) {
+    const product = await productRepository.upsertProductFromWebhook(businessId, productDto);
+    await logService.logSuccess(
+      `Product '${productDto.name}' (Ext #${productDto.external_product_id}) synced via webhook.`,
+      { business_id: businessId, context: { external_product_id: productDto.external_product_id, is_active: productDto.is_active } }
+    );
+    return product;
+  }
+
+  /**
+   * Handle inbound product.deleted / product.restored webhook (toggles is_active).
+   */
+  async setProductActiveFromWebhook(businessId, externalProductId, isActive) {
+    const updated = await productRepository.setProductActiveStatus(businessId, externalProductId, isActive);
+    await logService.logCaution(
+      `Product Ext #${externalProductId} marked ${isActive ? 'active (restored)' : 'inactive (deleted)'} via webhook.`,
+      { business_id: businessId, context: { external_product_id: externalProductId, is_active: isActive, matched: updated } }
+    );
+    return { success: true, external_product_id: String(externalProductId), is_active: isActive, updated };
   }
 
   // ---------------------------------------------------------------------------

@@ -179,7 +179,14 @@ class AuthService {
     const refreshToken = mainEngineAuth.refresh_token;
 
     // 2. Fetch all businesses associated with this vendor (Multi-Business context)
-    const businesses = await this.fetchVendorBusinesses(user.id, accessToken, mainEngineAuth.business);
+    const fetchedBusinesses = await this.fetchVendorBusinesses(user.id, accessToken, mainEngineAuth.business);
+    const loginBiz = mainEngineAuth.business;
+    const businesses = loginBiz?.id
+      ? [
+          fetchedBusinesses.find((b) => String(b.id) === String(loginBiz.id)) || loginBiz,
+          ...fetchedBusinesses.filter((b) => String(b.id) !== String(loginBiz.id))
+        ]
+      : fetchedBusinesses;
 
     // 3. Ensure local business_settings exist for each business in the background
     setImmediate(() => {

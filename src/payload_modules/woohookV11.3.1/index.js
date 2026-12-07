@@ -28,36 +28,50 @@ class WooHookV11_3_1_Module {
   }
 
   /**
-   * Parse and translate incoming WooCommerce webhook payload into Canonical Order DTO.
+   * Detect entity ('order' | 'product' | 'ping') and action ('create' | 'update' | 'delete' | 'restore' | 'ping')
+   * from WooCommerce webhook topic/event headers and payload status.
+   */
+  detectTopic(headers = {}, payload = {}) {
+    const topic = String(headers['x-wc-webhook-topic'] || '').toLowerCase().trim();
+    const event = String(headers['x-wc-webhook-event'] || '').toLowerCase().trim();
+
+    if (
+      topic.includes('webhook_delivery') ||
+      topic.includes('action.woocommerce_webhook_delivery') ||
+      event === 'ping' ||
+      (payload && typeof payload === 'object' && payload.webhook_id)
+    ) {
+      return { entity: 'ping', action: 'ping' };
+    }
+
+    if (topic.startsWith('product.') || event.startsWith('product.')) {
+      const sub = (topic || event).split('.')[1] || 'created';
+      if (sub === 'deleted' || sub === 'trashed') return { entity: 'product', action: 'delete' };
+      if (sub === 'restored') return { entity: 'product', action: 'restore' };
+      if (sub === 'updated') {
+        return { entity: 'product', action: payload?.status === 'trash' ? 'delete' : 'update' };
+      }
+      return { entity: 'product', action: 'create' };
+    }
+
+    const orderSub = (topic || event).includes('.') ? (topic || event).split('.')[1] : (event || 'created');
+    if (orderSub === 'deleted' || orderSub === 'trashed') return { entity: 'order', action: 'delete' };
+    if (orderSub === 'restored') return { entity: 'order', action: 'restore' };
+    if (orderSub === 'updated') {
+      return { entity: 'order', action: payload?.status === 'trash' ? 'delete' : 'update' };
+    }
+    return { entity: 'order', action: 'create' };
+  }
+
+  /**
+   * Parse and translate incoming WooCommerce webhook payload into Canonical Order/Product DTO.
    * 
    * @param {Object|string} rawBody - The parsed or raw JSON body.
    * @param {Object} headers - Incoming HTTP request headers.
    * @returns {Object} Parse result object.
    */
   parseRequest(rawBody, headers = {}) {
-    // -------------------------------------------------------------------------
-    // 1. Detect Handshake Ping (WooCommerce webhook verification)
-    // -------------------------------------------------------------------------
-    const topic = String(headers['x-wc-webhook-topic'] || '').toLowerCase();
-    const event = String(headers['x-wc-webhook-event'] || '').toLowerCase();
-
-    if (
-      topic.includes('webhook_delivery') ||
-      topic.includes('action.woocommerce_webhook_delivery') ||
-      event === 'ping' ||
-      (rawBody && typeof rawBody === 'object' && rawBody.webhook_id)
-    ) {
-      return {
-        success: true,
-        isPing: true,
-        webhook_id: (rawBody && rawBody.webhook_id) || null,
-        message: 'Handshake ping recognized.'
-      };
-    }
-
-    // -------------------------------------------------------------------------
-    // 2. Parse Root JSON Structure
-    // -------------------------------------------------------------------------
+    // 1. Parse Root JSON Structure (if string) before topic status inspection
     let payload = rawBody;
     if (typeof payload === 'string') {
       try {
@@ -72,12 +86,56 @@ class WooHookV11_3_1_Module {
       }
     }
 
+    // 2. Detect Topic & Action
+    const { entity, action } = this.detectTopic(headers, payload);
+
+    if (entity === 'ping') {
+      return {
+        success: true,
+        entity: 'ping',
+        action: 'ping',
+        isPing: true,
+        webhook_id: (payload && payload.webhook_id) || null,
+        message: 'Handshake ping recognized.'
+      };
+    }
+
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
       return {
         success: false,
         error: 'INVALID_PAYLOAD_BODY',
         field: 'body',
         message: 'The webhook payload must be a non-empty JSON object.'
+      };
+    }
+
+    // 3. Product Topic Translation
+    if (entity === 'product') {
+      const extProdId = payload.id !== undefined && payload.id !== null ? String(payload.id).trim() : null;
+      if (!extProdId) {
+        return {
+          success: false,
+          error: 'MISSING_PRODUCT_ID',
+          field: 'id',
+          message: 'Product webhook payload must contain id.'
+        };
+      }
+      const rawPrice = payload.price !== undefined && payload.price !== ''
+        ? payload.price
+        : (payload.regular_price !== undefined && payload.regular_price !== '' ? payload.regular_price : 0);
+      return {
+        success: true,
+        entity: 'product',
+        action,
+        isPing: false,
+        data: {
+          external_product_id: extProdId,
+          name: payload.name ? String(payload.name).trim() : `Product #${extProdId}`,
+          sku: payload.sku ? String(payload.sku).trim() : null,
+          price: Number(rawPrice) || 0,
+          description: payload.short_description || payload.description || null,
+          is_active: action !== 'delete' && payload.status !== 'trash'
+        }
       };
     }
 
@@ -184,6 +242,8 @@ class WooHookV11_3_1_Module {
 
     return {
       success: true,
+      entity: 'order',
+      action,
       isPing: false,
       data: canonicalDTO
     };

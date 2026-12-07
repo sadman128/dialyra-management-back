@@ -67,7 +67,7 @@ class CronRetryService {
         }
       };
 
-      const dispatchPromise = cronRetryRepo.originateCall(payload, 60000)
+      const dispatchPromise = cronRetryRepo.originateCall(payload, 60000, item.dialyra_token || null)
         .then(async (ack) => {
           const callId = ack.call_session_id || ack.call_id || fallbackSessionId;
           await cronRetryRepo.saveEngagedCallId(item.queue_id, item.order_id, callId);

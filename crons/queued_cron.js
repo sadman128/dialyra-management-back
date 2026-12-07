@@ -20,7 +20,7 @@ async function runLoop() {
   while (!stopping) {
     try {
       const summary = await cronQueuedService.runQueuedCycle();
-      if (summary.dispatched > 0) {
+      if (summary.checked > 0) {
         console.log(`[QueuedCron] Checked: ${summary.checked} | Dispatched: ${summary.dispatched} | Skipped(Sched/Cap): ${summary.skippedSchedule}/${summary.skippedCapacity}`);
       }
     } catch (err) {

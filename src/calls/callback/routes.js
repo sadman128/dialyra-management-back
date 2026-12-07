@@ -12,6 +12,7 @@ const { authenticateCallback } = require('../../auth/middleware');
 
 // POST /api/v1/dialyra-callback & /api/v1/calls/callback (Protected by shared secret / HMAC signature)
 router.post('/', authenticateCallback, async (req, res) => {
+  console.log(`[CALLBACK] ${req.method} ${req.originalUrl}`, JSON.stringify(req.body || {}));
   try {
     const result = await callbackService.handleCallback(req.body);
     const statusCode = result.success ? 200 : (result.error === 'ORDER_NOT_FOUND' ? 404 : 400);

@@ -95,6 +95,83 @@ class ProductRepository {
     return rows;
   }
 
+  /**
+   * Idempotent upsert of a product from an inbound platform webhook (create/update).
+   */
+  async upsertProductFromWebhook(businessId, productDto) {
+    const extId = String(productDto.external_product_id).trim();
+    const isActive = productDto.is_active === false ? 0 : 1;
+    await db.query(`
+      INSERT INTO \`products\` (
+        \`business_id\`,
+        \`external_product_id\`,
+        \`sku\`,
+        \`name\`,
+        \`price\`,
+        \`is_active\`,
+        \`created_at\`,
+        \`updated_at\`
+      ) VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())
+      ON DUPLICATE KEY UPDATE
+        \`sku\` = COALESCE(VALUES(\`sku\`), \`sku\`),
+        \`name\` = VALUES(\`name\`),
+        \`price\` = VALUES(\`price\`),
+        \`is_active\` = VALUES(\`is_active\`),
+        \`updated_at\` = NOW()
+    `, [
+      businessId,
+      extId,
+      productDto.sku || extId,
+      productDto.name || `Product #${extId}`,
+      Number(productDto.price || 0),
+      isActive
+    ]);
+    return this.findByExternalId(businessId, extId);
+  }
+
+  /**
+   * Async-safe batch insert for missing products discovered in order line_items.
+   * Uses INSERT IGNORE so concurrent orders never collide.
+   */
+  async insertMissingProductsBatch(businessId, missingItems = []) {
+    if (!missingItems || missingItems.length === 0) return;
+    const values = missingItems.map((it) => {
+      const extId = String(it.external_product_id).trim();
+      return [
+        businessId,
+        extId,
+        it.sku || extId,
+        it.name || `Product #${extId}`,
+        Number(it.price || 0),
+        1
+      ];
+    });
+    await db.query(`
+      INSERT IGNORE INTO \`products\` (
+        \`business_id\`,
+        \`external_product_id\`,
+        \`sku\`,
+        \`name\`,
+        \`price\`,
+        \`is_active\`,
+        \`created_at\`,
+        \`updated_at\`
+      ) VALUES ${values.map(() => '(?, ?, ?, ?, ?, ?, NOW(), NOW())').join(', ')}
+    `, values.flat());
+  }
+
+  /**
+   * Soft-delete or restore a product via is_active flag (scoped by business_id).
+   */
+  async setProductActiveStatus(businessId, externalProductId, isActive) {
+    const [result] = await db.query(`
+      UPDATE \`products\`
+      SET \`is_active\` = ?, \`updated_at\` = NOW()
+      WHERE \`business_id\` = ? AND \`external_product_id\` = ?
+    `, [isActive ? 1 : 0, businessId, String(externalProductId).trim()]);
+    return result.affectedRows > 0;
+  }
+
   // ---------------------------------------------------------------------------
   // Management CRUD Methods (Frontend Integration)
   // ---------------------------------------------------------------------------

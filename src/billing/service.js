@@ -14,20 +14,33 @@
 const billingRepository = require('./repository');
 const logService = require('../log/service');
 
+const BALANCE_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes per user
+const userBalanceCache = new Map();
+
 class BillingService {
   /**
    * Fetch current prepaid balance and credit status for the authenticated user and business.
+   * Cached per user for 30 minutes unless `forceSync` is true.
    * 
    * @param {string} token - Authenticated Bearer JWT
    * @param {Object} user - Decoded user profile { id, email, role }
    * @param {number} businessId - Active business scope
+   * @param {boolean} [forceSync=false] - Bypass cache and sync from Main Engine
    * @returns {Promise<Object>} Formatted wallet balance DTO
    */
-  async getBalance(token, user = {}, businessId = 1) {
+  async getBalance(token, user = {}, businessId = 1, forceSync = false) {
     if (!token) {
       const err = new Error('Authentication token is required to inspect wallet balance.');
       err.status = 401;
       throw err;
+    }
+
+    const cacheKey = String(user.id || user.email || token);
+    if (!forceSync) {
+      const cached = userBalanceCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data;
+      }
     }
 
     try {
@@ -38,7 +51,7 @@ class BillingService {
         context: { user_id: user.id, email: user.email, balance: data.balance }
       });
 
-      return {
+      const result = {
         success: true,
         balance: data.balance || '0.00',
         available_credit: data.available_credit || data.balance || '0.00',
@@ -50,6 +63,8 @@ class BillingService {
           ready_for_billing: true
         }
       };
+      userBalanceCache.set(cacheKey, { data: result, expiresAt: Date.now() + BALANCE_CACHE_TTL_MS });
+      return result;
     } catch (err) {
       // Offline Development Fallback: Only outside production when Main Engine is disconnected
       if (

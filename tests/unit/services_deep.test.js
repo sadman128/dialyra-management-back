@@ -495,9 +495,9 @@ describe('Phase 1.7: Deep Service & Cron Unit Tests (Isolated Mocks)', () => {
     const { validateSafeWebhookUrl } = require('../../src/utils/urlSecurity');
     const { parseOptionalIsoDate, pickAllowed, sanitizeId } = require('../../src/utils/validation');
 
-    assert.throws(() => validateEnv({ NODE_ENV: 'production', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'tok_calls_originate_local_dev' }), /real DIALYRA_ACCESS_TOKEN/);
-    assert.throws(() => validateEnv({ NODE_ENV: 'production', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'real_tok' }), /DIALYRA_CALLBACK_SECRET/);
-    assert.doesNotThrow(() => validateEnv({ NODE_ENV: 'production', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'real_tok', DIALYRA_CALLBACK_SECRET: 'cb_sec' }));
+    assert.throws(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'tok_calls_originate_local_dev' }), /real DIALYRA_ACCESS_TOKEN/);
+    assert.throws(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'real_tok' }), /DIALYRA_CALLBACK_SECRET/);
+    assert.doesNotThrow(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'real_tok', DIALYRA_CALLBACK_SECRET: 'cb_sec' }));
 
     assert.throws(() => validateSafeWebhookUrl('ftp://example.com/a', { allowPrivate: false }), /http/);
     assert.throws(() => validateSafeWebhookUrl('http://[::1]/a', { allowPrivate: false }), /private/);

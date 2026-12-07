@@ -31,7 +31,8 @@ class CronEngagedRepository {
         o.retry_count,
         bs.auto_retry,
         bs.retry_delay_mins,
-        bs.max_retry
+        bs.max_retry,
+        bs.dialyra_token
       FROM \`call_queue\` cq
       INNER JOIN \`orders\` o ON cq.order_id = o.id
       INNER JOIN \`business_settings\` bs ON cq.business_id = bs.id
@@ -143,12 +144,12 @@ class CronEngagedRepository {
     );
   }
 
-  async fetchEngineCallHistory(callId) {
-    return engineClient.fetchCallHistoryBySession(callId);
+  async fetchEngineCallHistory(callId, jwtToken = null) {
+    return engineClient.fetchCallHistoryBySession(callId, 15000, jwtToken);
   }
 
-  async hangupEngineCall(callId) {
-    return engineClient.hangupCall(callId);
+  async hangupEngineCall(callId, accessToken = null) {
+    return engineClient.hangupCall(callId, 15000, accessToken);
   }
 }
 

@@ -114,6 +114,42 @@ router.post('/:id/call', async (req, res) => {
   }
 });
 
+// DELETE /api/v1/orders/:id/queue - Remove order from call_queue and mark as no_auto_call
+router.delete('/:id/queue', async (req, res) => {
+  try {
+    const id = sanitizeId(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Order ID must be a positive integer.' });
+    }
+    const result = await orderService.removeFromQueue(req.businessId, id);
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: 'REMOVE_FROM_QUEUE_FAILED',
+      message: err.message
+    });
+  }
+});
+
+// POST /api/v1/orders/:id/hangup - Hang up an engaged/calling order call and release slot
+router.post('/:id/hangup', async (req, res) => {
+  try {
+    const id = sanitizeId(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Order ID must be a positive integer.' });
+    }
+    const result = await orderService.hangupOrderCall(req.businessId, id);
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: 'HANGUP_FAILED',
+      message: err.message
+    });
+  }
+});
+
 // POST /api/v1/orders/:id/retry - Trigger manual call retry
 router.post('/:id/retry', async (req, res) => {
   try {

@@ -30,13 +30,13 @@ class CronQueuedRepository {
         o.delivery_address,
         o.order_total,
         bs.concurrent_calls,
-        bs.default_flow_id
+        bs.default_flow_id,
+        bs.dialyra_token
       FROM \`call_queue\` cq
       INNER JOIN \`orders\` o ON cq.order_id = o.id
       INNER JOIN \`business_settings\` bs ON cq.business_id = bs.id
       WHERE cq.status = 'queued'
         AND cq.next_attempt_at <= NOW()
-        AND bs.call_enabled = 1
       ORDER BY cq.next_attempt_at ASC, cq.id ASC
     `);
     return rows;
@@ -57,12 +57,12 @@ class CronQueuedRepository {
 
       // 1. Lock business row to serialize store concurrency checks
       const [bsRows] = await conn.query(
-        'SELECT concurrent_calls FROM `business_settings` WHERE `id` = ? AND `call_enabled` = 1 FOR UPDATE',
+        'SELECT concurrent_calls FROM `business_settings` WHERE `id` = ? FOR UPDATE',
         [businessId]
       );
       if (bsRows.length === 0) {
         await conn.rollback();
-        return { acquired: false, reason: 'STORE_DISABLED' };
+        return { acquired: false, reason: 'BUSINESS_NOT_FOUND' };
       }
       const maxStoreConcurrent = Math.max(1, Number(bsRows[0].concurrent_calls) || 1);
 
@@ -169,8 +169,8 @@ class CronQueuedRepository {
   /**
    * Send origination request to Main Engine.
    */
-  async originateCall(payload, timeoutMs = 60000) {
-    return engineClient.originateCall(payload, timeoutMs);
+  async originateCall(payload, timeoutMs = 60000, accessToken = null) {
+    return engineClient.originateCall(payload, timeoutMs, accessToken);
   }
 }
 

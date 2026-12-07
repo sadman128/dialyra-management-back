@@ -9,6 +9,7 @@
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
 const { MAIN_ENGINE_URL } = require('../config/env');
+const DIALYRA_ACCESS_TOKEN = process.env.DIALYRA_ACCESS_TOKEN || process.env.DIALYRA_API_KEY || '';
 
 class TestToolsRepository {
   /**
@@ -16,9 +17,13 @@ class TestToolsRepository {
    */
   async _requestMainEngine(path, options = {}) {
     const url = `${MAIN_ENGINE_URL}${path}`;
+    const accessTok = options.token || DIALYRA_ACCESS_TOKEN || '';
     const headers = {
       'Content-Type': 'application/json',
-      ...(options.token ? { 'Authorization': `Bearer ${options.token}` } : {}),
+      ...(accessTok ? {
+        ...(accessTok.split('.').length === 3 ? { 'Authorization': `Bearer ${accessTok}` } : {}),
+        'X-Dialyra-Access-Token': accessTok
+      } : {}),
       ...(options.headers || {})
     };
 
@@ -56,17 +61,17 @@ class TestToolsRepository {
    */
   async originateCall(token, payload) {
     try {
-      return await this._requestMainEngine('/call', {
+      return await this._requestMainEngine('/runtime/calls/originate', {
         token,
         method: 'POST',
         body: payload
       });
-    } catch (v2Err) {
-      if (v2Err.status && v2Err.status !== 404) {
-        throw v2Err;
+    } catch (v3Err) {
+      if (v3Err.status && v3Err.status !== 404) {
+        throw v3Err;
       }
-      // Fallback attempt to v3 runtime originate only when v2 endpoint does not exist (404) or transport offline
-      return await this._requestMainEngine('/runtime/calls/originate', {
+      // Fallback attempt to v2 /call only when /runtime/calls/originate does not exist (404)
+      return await this._requestMainEngine('/call', {
         token,
         method: 'POST',
         body: payload

@@ -31,30 +31,40 @@ class CronEngagedService {
 
     const engagedCalls = await cronEngagedRepo.getEngagedCalls();
     summary.checked = engagedCalls.length;
+    const mainEngineJwt = String(process.env.MAIN_ENGINE_JWT || '').trim();
 
     for (const item of engagedCalls) {
       // 1. Check if Main Engine already finished the call (missed webhook recovery)
-      if (item.call_id) {
+      if (item.call_id && mainEngineJwt) {
         try {
-          const engineRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id);
+          const engineRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id, mainEngineJwt);
           const recStatus = engineRecord && String(engineRecord.status || '').toLowerCase();
-          if (engineRecord && ['completed', 'ended', 'finished', 'answered', 'no_answer', 'busy', 'failed'].includes(recStatus)) {
+          if (engineRecord && ['completed', 'ended', 'finished', 'answered', 'no_answer', 'busy', 'failed', 'canceled'].includes(recStatus)) {
+            const tv = engineRecord.template_values || {};
+            const dtmfFromTimeline = Array.isArray(engineRecord?.timeline?.dtmf_events)
+              ? engineRecord.timeline.dtmf_events.find((e) => e && e.digits !== undefined && String(e.digits).trim() !== '')?.digits
+              : undefined;
+            const dtmfVal = tv.dtmf_value ?? dtmfFromTimeline;
             await callbackService.handleCallback({
               ...engineRecord,
+              ...(tv.order_action && !engineRecord.order_action ? { order_action: tv.order_action } : {}),
+              ...(dtmfVal !== undefined && engineRecord.dtmf_value === undefined ? { dtmf_value: String(dtmfVal).trim() } : {}),
               call_session_id: item.call_id,
               order_id: item.order_id,
               business_id: item.business_id,
               internal_order_id: item.order_id
             });
+            console.log(`[EngagedCron] Reconciled Call #${item.call_id} (Order #${item.order_id}) via MAIN_ENGINE_JWT history (${recStatus}).`);
             summary.reconciled++;
             continue;
           }
         } catch (lookupErr) {
-          // Engine offline or lookup error — fall through cleanly to timeout check
-          await logService.logCaution(
-            `[EngagedCron] Engine history lookup failed for Call #${item.call_id} (Order #${item.order_id}): ${lookupErr.message}. Falling through to timeout check.`,
-            { business_id: item.business_id, context: { queue_id: item.queue_id, call_id: item.call_id } }
-          );
+          const msg = `[EngagedCron] JWT history lookup failed for Call #${item.call_id} (Order #${item.order_id}): ${lookupErr.message}. Falling through to timeout check.`;
+          console.warn(msg);
+          await logService.logCaution(msg, {
+            business_id: item.business_id,
+            context: { queue_id: item.queue_id, call_id: item.call_id }
+          });
         }
       }
 
@@ -75,7 +85,7 @@ class CronEngagedService {
       // 4. Terminate active channel on Main Engine if call_id exists (404 treated safely as ended)
       if (item.call_id) {
         try {
-          await cronEngagedRepo.hangupEngineCall(item.call_id);
+          await cronEngagedRepo.hangupEngineCall(item.call_id, item.dialyra_token || null);
         } catch (hangupErr) {
           await logService.logCaution(
             `[EngagedCron] Hangup warning for Order #${item.order_id} (Call #${item.call_id}): ${hangupErr.message}`,
