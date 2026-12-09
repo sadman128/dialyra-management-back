@@ -74,6 +74,26 @@ router.post('/users', requirePlainObject, async (req, res) => {
   }
 });
 
+// POST /api/v1/agents/calls/originate - Originate an agent-side call from a local SIP extension
+router.post('/calls/originate', requirePlainObject, async (req, res) => {
+  try {
+    const token = req.token || req.headers['authorization']?.replace(/^Bearer\s+/i, '');
+    const result = await agentsService.originateCall(
+      req.externalBusinessId || req.businessId,
+      req.body,
+      token,
+      { localBusinessId: req.businessId }
+    );
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: 'AGENT_CALL_ORIGINATE_FAILED',
+      message: err.message
+    });
+  }
+});
+
 // GET /api/v1/agents/:id - Get agent details
 router.get('/:id', async (req, res) => {
   try {

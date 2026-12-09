@@ -20,6 +20,81 @@ const activeCallbacks = new Set();
 
 class CallbackService {
   /**
+   * Extract ordered, deduplicated DTMF sequence from Main Engine timeline/template_values.
+   * Within a single gather prompt window (dtmf.wait_started / node_id), repeated taps
+   * are collapsed: prefers dtmf.completed, otherwise takes the first non-empty dtmf.received.
+   *
+   * @param {Object} data
+   * @returns {Array<string>}
+   */
+  extractDtmfSequence(data = {}) {
+    const rawEvents = Array.isArray(data?.timeline?.dtmf_events)
+      ? data.timeline.dtmf_events
+      : (Array.isArray(data?.dtmf_events) ? data.dtmf_events : null);
+
+    if (rawEvents && rawEvents.length > 0) {
+      const windows = [];
+      let currentWindow = null;
+
+      for (const ev of rawEvents) {
+        if (!ev || typeof ev !== 'object') continue;
+        const evType = String(ev.event_type || '').toLowerCase();
+        const nodeId = ev.node_id != null ? String(ev.node_id) : '';
+        const digits = ev.digits !== undefined && ev.digits !== null ? String(ev.digits).trim() : '';
+
+        if (evType === 'dtmf.wait_started') {
+          currentWindow = { nodeId, completed: null, firstReceived: null };
+          windows.push(currentWindow);
+          continue;
+        }
+
+        if (!currentWindow || (nodeId && currentWindow.nodeId && nodeId !== currentWindow.nodeId)) {
+          currentWindow = { nodeId, completed: null, firstReceived: null };
+          windows.push(currentWindow);
+        }
+
+        if (evType === 'dtmf.completed' && digits) {
+          if (!currentWindow.completed) currentWindow.completed = digits;
+        } else if (digits && !currentWindow.firstReceived) {
+          currentWindow.firstReceived = digits;
+        }
+      }
+
+      const seq = windows
+        .map((w) => w.completed || w.firstReceived)
+        .filter(Boolean);
+      if (seq.length > 0) return seq;
+    }
+
+    if (Array.isArray(data?.dtmf_history) && data.dtmf_history.length > 0) {
+      const seq = [];
+      let lastNodeKey = null;
+      for (const entry of data.dtmf_history) {
+        if (!entry || typeof entry !== 'object') continue;
+        const val = entry.value !== undefined && entry.value !== null ? String(entry.value).trim() : '';
+        if (!val) continue;
+        const nodeMarker = entry.node_id != null ? `id:${entry.node_id}` : (entry.node_key ? `key:${entry.node_key}` : '');
+        if (nodeMarker && nodeMarker === lastNodeKey) continue;
+        lastNodeKey = nodeMarker || null;
+        seq.push(val);
+      }
+      if (seq.length > 0) return seq;
+    }
+
+    if (Array.isArray(data?.dtmf_sequence) && data.dtmf_sequence.length > 0) {
+      const seq = data.dtmf_sequence.map((d) => String(d ?? '').trim()).filter(Boolean);
+      if (seq.length > 0) return seq;
+    }
+
+    const single = data.dtmf_value !== undefined ? data.dtmf_value : data.dtmf_key;
+    if (single !== undefined && single !== null && String(single).trim() !== '') {
+      return [String(single).trim()];
+    }
+
+    return [];
+  }
+
+  /**
    * Process incoming post-call webhook from Main Engine / Asterisk.
    * 
    * @param {Object} payload 
@@ -122,12 +197,16 @@ class CallbackService {
       const currentAttempts = (order.retry_count || 0) + 1;
 
       // 6. Outcome Mapping (Dual-Path Resolution)
-      // Path A: Check if Main Engine provided an explicit status or order action
+      // Path A: Check if Main Engine provided an explicit semantic status or order action
+      const NON_OUTCOME_STATUSES = [
+        'initiated', 'in_progress', 'completed', 'active', 'ringing',
+        'calling', 'answered', 'answer', 'ended', 'finished', 'dialing', 'queued'
+      ];
       const explicitResponse = (
         data.order_action ||
         data.customer_response ||
         data.outcome ||
-        (data.status && !['initiated', 'in_progress', 'completed', 'active', 'ringing', 'calling'].includes(String(data.status).toLowerCase()) ? data.status : null)
+        (data.status && !NON_OUTCOME_STATUSES.includes(String(data.status).toLowerCase().trim()) ? data.status : null)
       );
 
       let callStatus = 'completed';
@@ -135,8 +214,25 @@ class CallbackService {
       let orderCallStatus = 'confirmed';
       let isTerminal = false;
 
-      const dtmf = (dtmf_value !== undefined && dtmf_value !== null) ? String(dtmf_value).trim() : null;
+      const dtmfSequence = this.extractDtmfSequence(data);
+      const dtmf = dtmfSequence.length > 0
+        ? dtmfSequence.join(',').slice(0, 32)
+        : ((dtmf_value !== undefined && dtmf_value !== null && String(dtmf_value).trim() !== '') ? String(dtmf_value).trim() : null);
       const cause = (hangup_cause || '').toUpperCase();
+      const timelineActions = Array.isArray(data?.timeline?.actions) ? data.timeline.actions : [];
+      const hasTransferConnected = timelineActions.some(
+        (a) => a && (a.event_type === 'transfer_connected' || a.payload?.event_type === 'transfer_connected')
+      );
+      const hasHangupDetected = timelineActions.some((a) => a && a.event_type === 'hangup_detected');
+      const hasFlowFailed = timelineActions.some(
+        (a) => a && (a.event_type === 'flow.failed' || a.event_type === 'call.failed')
+      );
+      const wasAnswered = Boolean(
+        data?.answered_at ||
+        data?.call_answered_at ||
+        ['answer', 'answered'].includes(String(data?.call_status || data?.status || '').toLowerCase().trim()) ||
+        dtmfSequence.length > 0
+      );
 
       if (explicitResponse) {
         // --- PATH A: Direct Semantic Response from Main Engine ---
@@ -156,9 +252,13 @@ class CallbackService {
           customerResponse = 'transferred';
           orderCallStatus = 'transferred';
           isTerminal = true;
-        } else if (norm === 'no_answer' || norm === 'timeout') {
+        } else if (norm === 'hangup' || norm === 'no_input') {
           callStatus = 'no_answer';
-          customerResponse = 'no_answer';
+          customerResponse = norm;
+          orderCallStatus = 'retry_scheduled';
+        } else if (norm === 'no_answer' || norm === 'timeout') {
+          callStatus = 'failed';
+          customerResponse = norm;
           orderCallStatus = 'retry_scheduled';
         } else if (norm === 'busy') {
           callStatus = 'busy';
@@ -166,14 +266,17 @@ class CallbackService {
           orderCallStatus = 'retry_scheduled';
         } else {
           callStatus = 'failed';
-          customerResponse = 'failed';
+          customerResponse = norm || 'failed';
           orderCallStatus = 'retry_scheduled';
         }
-      } else if (dtmf) {
-        // --- PATH B: Raw DTMF Digit - Check Active Flow Configuration Dynamically ---
-        // Do NOT hardcode 1/2. Checks actual flow DTMF mappings, branch configurations, and graph transitions.
+      } else if (dtmfSequence.length > 0) {
+        // --- PATH B: Ordered DTMF Sequence - Walk Flow Graph Dynamically ---
         const flowId = data.flow_id || order.resolved_flow_id || settings.default_flow_id || 101;
-        const resolution = await flowService.resolveDtmfIntent(flowId, dtmf);
+        const resolution = await flowService.resolveDtmfSequence(flowId, dtmfSequence, {
+          timeline: data.timeline || null,
+          token: settings?.dialyra_token || null,
+          businessId
+        });
 
         customerResponse = resolution.outcome;
         isTerminal = Boolean(resolution.isTerminal);
@@ -187,25 +290,42 @@ class CallbackService {
         } else if (customerResponse === 'transferred') {
           callStatus = 'transferred';
           orderCallStatus = 'transferred';
+        } else if (customerResponse === 'failed') {
+          callStatus = 'failed';
+          orderCallStatus = 'retry_scheduled';
         } else {
-          callStatus = 'completed';
+          // Answered, but job not completed (e.g., hangup, no_input, transfer_failed, unrecognized)
+          callStatus = 'no_answer';
           orderCallStatus = 'retry_scheduled';
         }
-      } else if (cause === 'NO_ANSWER' || cause === 'TIMEOUT') {
-        callStatus = 'no_answer';
-        customerResponse = 'no_answer';
-        orderCallStatus = 'retry_scheduled';
+      } else if (hasTransferConnected) {
+        callStatus = 'transferred';
+        customerResponse = 'transferred';
+        orderCallStatus = 'transferred';
+        isTerminal = true;
       } else if (cause === 'BUSY') {
         callStatus = 'busy';
         customerResponse = 'busy';
         orderCallStatus = 'retry_scheduled';
-      } else if (cause.includes('CONGESTION') || cause.includes('FAILED') || cause.includes('ERROR')) {
+      } else if (cause === 'NO_ANSWER' || cause === 'TIMEOUT') {
+        callStatus = 'failed';
+        customerResponse = cause.toLowerCase();
+        orderCallStatus = 'retry_scheduled';
+      } else if (cause.includes('CONGESTION') || cause.includes('FAILED') || cause.includes('ERROR') || cause.includes('CHANUNAVAIL') || hasFlowFailed) {
         callStatus = 'failed';
         customerResponse = 'failed';
         orderCallStatus = 'retry_scheduled';
+      } else if (wasAnswered && hasHangupDetected) {
+        callStatus = 'no_answer';
+        customerResponse = 'hangup';
+        orderCallStatus = 'retry_scheduled';
+      } else if (wasAnswered) {
+        callStatus = 'no_answer';
+        customerResponse = 'no_input';
+        orderCallStatus = 'retry_scheduled';
       } else {
-        callStatus = 'completed';
-        customerResponse = 'none';
+        callStatus = 'failed';
+        customerResponse = cause ? cause.toLowerCase().slice(0, 50) : 'failed';
         orderCallStatus = 'retry_scheduled';
       }
 

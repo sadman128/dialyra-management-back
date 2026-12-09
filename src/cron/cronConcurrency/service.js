@@ -2,85 +2,88 @@
 
 /**
  * Cron Concurrency Service
- * Queries Main Engine SIP trunks to verify true active call capacity (sum across trunks).
- * Acts as an automatic Circuit Breaker: sets available_calls = 0 if Main Engine is offline.
+ * Syncs per-business `call_concurrency` against Main Engine's
+ * `GET /call/active?business_id={external_business_id}` on startup and every 30 minutes.
+ * Businesses without an external_business_id or dialyra_token are set to 0/0 (no calls).
  */
 
 const cronConcurrencyRepo = require('./repository');
 const logService = require('../../log/service');
 
-const DEFAULT_FALLBACK_MAX = 20;
+const FAILURE_WAIT_MS = 60 * 1000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class CronConcurrencyService {
   /**
-   * Reconcile engine_capacity with live Main Engine SIP Trunk active call counts.
+   * Sync a single business's `call_concurrency` row at business creation/settings init.
+   * Defaults to active_calls = 0, max_concurrent_calls = 0 if token/API unavailable.
+   */
+  async syncBusinessCapacity(businessId) {
+    const biz = await cronConcurrencyRepo.getBusinessForSync(businessId);
+    if (!biz) return { synced: false, active_calls: 0, max_concurrent_calls: 0 };
+
+    const extId = biz.external_business_id;
+    const token = typeof biz.dialyra_token === 'string' ? biz.dialyra_token.trim() : '';
+
+    if (!extId || !token) {
+      await cronConcurrencyRepo.upsertBusinessConcurrency(biz.id, extId, 0, 0, false);
+      return { synced: false, active_calls: 0, max_concurrent_calls: 0 };
+    }
+
+    try {
+      const cap = await cronConcurrencyRepo.fetchActiveCallCapacity(extId, token);
+      await cronConcurrencyRepo.upsertBusinessConcurrency(biz.id, extId, cap.active_calls, cap.max_concurrent_calls, true);
+      return { synced: true, ...cap };
+    } catch (err) {
+      await cronConcurrencyRepo.upsertBusinessConcurrency(biz.id, extId, 0, 0, false);
+      return { synced: false, active_calls: 0, max_concurrent_calls: 0, error: err.message };
+    }
+  }
+
+  /**
+   * Reconcile `call_concurrency` for all businesses in `business_settings`.
+   * If a request fails, waits 1 minute and continues.
    *
    * @returns {Promise<Object>}
    */
-  async syncCapacity() {
-    const current = await cronConcurrencyRepo.getCurrentCapacity();
+  async syncCapacity(waitOnFailureMs = FAILURE_WAIT_MS) {
+    const businesses = await cronConcurrencyRepo.listBusinessesForSync();
+    let syncedCount = 0;
+    let zeroedCount = 0;
+    let failedCount = 0;
 
-    try {
-      const data = await cronConcurrencyRepo.fetchMainEngineTrunks();
-      const trunks = Array.isArray(data) ? data : (Array.isArray(data?.items) ? data.items : []);
+    for (const biz of businesses) {
+      const extId = biz.external_business_id;
+      const token = typeof biz.dialyra_token === 'string' ? biz.dialyra_token.trim() : '';
 
-      let totalMax = 0;
-      let totalActive = 0;
-
-      for (const t of trunks) {
-        if (t.is_active === false || t.status === 'inactive') continue;
-        totalMax += Number(t.max_concurrent_calls || 0);
-        totalActive += Number(t.active_calls || 0);
+      if (!extId || !token) {
+        await cronConcurrencyRepo.upsertBusinessConcurrency(biz.id, extId, 0, 0, true);
+        zeroedCount++;
+        continue;
       }
 
-      if (totalMax <= 0) {
-        totalMax = DEFAULT_FALLBACK_MAX;
-      }
-
-      const realAvailable = Math.max(0, totalMax - totalActive);
-      const drifted = Number(current.available_calls) !== realAvailable || Number(current.max_concurrent_calls) !== totalMax;
-
-      await cronConcurrencyRepo.updateCapacity(totalMax, realAvailable);
-
-      if (drifted) {
+      try {
+        const cap = await cronConcurrencyRepo.fetchActiveCallCapacity(extId, token);
+        await cronConcurrencyRepo.upsertBusinessConcurrency(biz.id, extId, cap.active_calls, cap.max_concurrent_calls, true);
+        syncedCount++;
+      } catch (err) {
+        failedCount++;
         await logService.logCaution(
-          `[ConcurrencyCron] Synced Main Engine capacity: Available=${realAvailable}/${totalMax} (was ${current.available_calls}/${current.max_concurrent_calls}).`,
-          { context: { totalMax, totalActive, realAvailable, previousAvailable: current.available_calls } }
-        );
+          `[ConcurrencyCron] Failed to sync business #${biz.id} (ext #${extId}): ${err.message}. Waiting ${Math.round(waitOnFailureMs / 1000)}s before continuing.`,
+          { business_id: biz.id, context: { external_business_id: extId, error: err.message } }
+        ).catch(() => {});
+        if (waitOnFailureMs > 0) {
+          await sleep(waitOnFailureMs);
+        }
       }
-
-      return {
-        online: true,
-        max: totalMax,
-        active: totalActive,
-        available: realAvailable,
-        drifted
-      };
-    } catch (err) {
-      // Main Engine genuinely offline / unreachable -> set capacity to 0 (circuit breaker)
-      if (Number(current.available_calls) !== 0) {
-        await cronConcurrencyRepo.setCapacityZero();
-        await logService.logError(
-          `[ConcurrencyCron] Main Engine unreachable (${err.message}). Available calls set to 0 to pause outbound dialing.`,
-          { context: { error: err.message } }
-        );
-      } else {
-        // Engine still offline — capacity already 0, suppress repeat error log but keep a caution trail
-        await cronConcurrencyRepo.setCapacityZero();
-        await logService.logCaution(
-          `[ConcurrencyCron] Main Engine still unreachable (${err.message}). Outbound dialing remains paused.`,
-          { context: { error: err.message } }
-        );
-      }
-
-      return {
-        online: false,
-        max: current.max_concurrent_calls,
-        active: null,
-        available: 0,
-        error: err.message
-      };
     }
+
+    return {
+      total: businesses.length,
+      synced: syncedCount,
+      zeroed: zeroedCount,
+      failed: failedCount
+    };
   }
 }
 

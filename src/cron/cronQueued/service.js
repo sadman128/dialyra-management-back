@@ -69,7 +69,6 @@ class CronQueuedService {
       const extOrderId = String(item.external_order_id || item.order_id);
       const payload = {
         call_session_id: fallbackSessionId,
-        business_id: item.business_id,
         order_id: extOrderId,
         external_order_id: extOrderId,
         flow_id: item.flow_id || item.default_flow_id || 101,

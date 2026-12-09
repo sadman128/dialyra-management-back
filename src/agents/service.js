@@ -340,6 +340,98 @@ class AgentsService {
       updated_at: new Date().toISOString()
     };
   }
+
+  /**
+   * Originate an agent-side outbound call from a local SIP extension.
+   */
+  async originateCall(businessId, payload = {}, token, opts = {}) {
+    const bizId = this._requireBusinessId(businessId);
+    const localBusinessId = Number(opts.localBusinessId || bizId) || bizId;
+    const fromExtension = typeof payload.from_extension === 'string' ? payload.from_extension.trim() : '';
+    let to = typeof payload.to === 'string' ? payload.to.trim() : '';
+    const toType = payload.to_type === 'extension' ? 'extension' : 'external_number';
+    if (toType === 'external_number') {
+      to = to.replace(/[\s\-()]/g, '').replace(/^\+?88(01[3-9]\d{8})$/, '$1');
+    }
+    const timeoutSeconds = Math.max(5, Math.min(120, Number(payload.timeout_seconds || 30)));
+
+    if (!fromExtension) {
+      const err = new Error('from_extension (agent SIP extension) is required.');
+      err.status = 400;
+      throw err;
+    }
+    if (!to) {
+      const err = new Error('Destination phone number or extension (to) is required.');
+      err.status = 400;
+      throw err;
+    }
+
+    const body = {
+      business_id: bizId,
+      from_extension: fromExtension,
+      to,
+      to_type: toType,
+      timeout_seconds: timeoutSeconds
+    };
+
+    const remote = await agentsRepository.originateCall(body, token);
+    if (!remote) {
+      const err = new Error('Main Engine unreachable. Cannot originate agent call.');
+      err.status = 503;
+      throw err;
+    }
+
+    // Record agent call in local call_history if an order can be linked
+    if (remote.call_session_id) {
+      try {
+        const db = require('../config/database');
+        const callHistoryService = require('../callHistory/service');
+        let matchedOrder = null;
+        const explicitOrderId = Number(payload.order_id);
+        if (Number.isInteger(explicitOrderId) && explicitOrderId > 0) {
+          const [rows] = await db.query(
+            'SELECT id, retry_count FROM `orders` WHERE `id` = ? AND `business_id` = ? LIMIT 1',
+            [explicitOrderId, localBusinessId]
+          );
+          matchedOrder = rows[0] || null;
+        }
+        if (!matchedOrder && toType === 'external_number') {
+          const digits = to.replace(/\D/g, '');
+          const tail = digits.length >= 10 ? digits.slice(-10) : digits;
+          if (tail) {
+            const [rows] = await db.query(
+              'SELECT id, retry_count FROM `orders` WHERE `business_id` = ? AND `customer_phone` LIKE ? ORDER BY `id` DESC LIMIT 1',
+              [localBusinessId, `%${tail}`]
+            );
+            matchedOrder = rows[0] || null;
+          }
+        }
+        if (matchedOrder) {
+          await callHistoryService.recordCall({
+            businessId: localBusinessId,
+            orderId: matchedOrder.id,
+            callSessionId: String(remote.call_session_id),
+            attemptNumber: (Number(matchedOrder.retry_count) || 0) + 1,
+            callStatus: 'completed',
+            customerResponse: 'agent_call',
+            dtmfKey: null,
+            durationSeconds: 0,
+            billsec: 0,
+            costAmount: 0.00
+          });
+        }
+      } catch (histErr) {
+        console.warn('[AgentsService] Failed to record agent call in call_history:', histErr.message);
+      }
+    }
+
+    await logService.logSuccess(
+      `Agent call originated from Ext #${fromExtension} to ${to} (${toType}).`,
+      { business_id: bizId, context: { from_extension: fromExtension, to, to_type: toType, call_session_id: remote.call_session_id } }
+    ).catch(() => {});
+
+    return remote;
+  }
 }
 
 module.exports = new AgentsService();

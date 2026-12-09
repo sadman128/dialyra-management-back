@@ -135,6 +135,18 @@ class AgentsRepository {
       token
     });
   }
+
+  /**
+   * Originate an agent-side call in Main Engine.
+   * Proxies to POST /agents/calls/originate.
+   */
+  async originateCall(body, token) {
+    return this._request('/agents/calls/originate', {
+      method: 'POST',
+      body,
+      token
+    });
+  }
 }
 
 module.exports = new AgentsRepository();

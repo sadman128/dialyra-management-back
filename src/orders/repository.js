@@ -21,6 +21,7 @@ class OrderRepository {
         id, 
         business_id, 
         external_order_id, 
+        external_order_status,
         customer_name, 
         customer_phone, 
         order_total, 
@@ -53,6 +54,7 @@ class OrderRepository {
         INSERT INTO \`orders\` (
           \`business_id\`,
           \`external_order_id\`,
+          \`external_order_status\`,
           \`customer_name\`,
           \`customer_phone\`,
           \`delivery_address\`,
@@ -60,10 +62,11 @@ class OrderRepository {
           \`call_status\`,
           \`resolved_flow_id\`,
           \`order_data\`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
         orderData.business_id,
         orderData.external_order_id,
+        orderData.external_order_status || null,
         orderData.customer_name,
         orderData.customer_phone,
         orderData.delivery_address || null,
@@ -344,7 +347,7 @@ class OrderRepository {
 
       const o = orderRows[0];
       if (mode === 'manual') {
-        if (!['no_auto_call', 'pending'].includes(o.call_status)) {
+        if (!['no_auto_call', 'pending', 'call_suppressed'].includes(o.call_status)) {
           const err = new Error(`Order #${orderId} has status '${o.call_status}' and cannot be started as a new manual call.`);
           err.status = 409;
           throw err;
@@ -449,10 +452,11 @@ class OrderRepository {
 
       // 1. Lock call_queue row first (prevents race with engaged_cron timeout handler)
       const [qRows] = await conn.query(
-        'SELECT id, status FROM `call_queue` WHERE `order_id` = ? FOR UPDATE',
+        'SELECT id, business_id, status FROM `call_queue` WHERE `order_id` = ? FOR UPDATE',
         [orderId]
       );
       const wasEngaged = qRows.length > 0 && qRows[0].status === 'engaged';
+      const bizId = qRows[0]?.business_id || null;
 
       // 2. Lock orders row to prevent duplicate multi-session callbacks from reverting a terminal status
       const [ordRows] = await conn.query(
@@ -502,13 +506,14 @@ class OrderRepository {
         await conn.query('DELETE FROM `call_queue` WHERE `order_id` = ?', [orderId]);
       }
 
-      // 4. Release global engine capacity slot (+1) ONLY if this row was actively engaged
-      if (wasEngaged) {
+      // 4. Release per-business call_concurrency slot (-1) ONLY if this row was actively engaged
+      if (wasEngaged && bizId) {
         await conn.query(`
-          UPDATE \`engine_capacity\`
-          SET \`available_calls\` = LEAST(\`max_concurrent_calls\`, \`available_calls\` + 1)
-          WHERE \`id\` = 1
-        `);
+          UPDATE \`call_concurrency\`
+          SET \`active_calls\` = GREATEST(0, \`active_calls\` - 1),
+              \`updated_at\` = NOW()
+          WHERE \`business_id\` = ?
+        `, [bizId]);
       }
 
       await conn.commit();
@@ -547,7 +552,7 @@ class OrderRepository {
       );
 
       await conn.query(
-        "UPDATE `orders` SET `call_status` = 'no_auto_call', `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?",
+        "UPDATE `orders` SET `call_status` = 'call_suppressed', `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?",
         [businessId, orderId]
       );
 
@@ -571,7 +576,8 @@ class OrderRepository {
 
       await conn.query(`
         UPDATE \`orders\`
-        SET \`customer_name\` = ?,
+        SET \`external_order_status\` = ?,
+            \`customer_name\` = ?,
             \`customer_phone\` = ?,
             \`delivery_address\` = ?,
             \`order_total\` = ?,
@@ -580,6 +586,7 @@ class OrderRepository {
             \`updated_at\` = NOW()
         WHERE \`business_id\` = ? AND \`id\` = ?
       `, [
+        updateData.external_order_status || null,
         updateData.customer_name,
         updateData.customer_phone,
         updateData.delivery_address || null,
@@ -657,10 +664,11 @@ class OrderRepository {
 
       if (wasEngaged) {
         await conn.query(`
-          UPDATE \`engine_capacity\`
-          SET \`available_calls\` = LEAST(\`max_concurrent_calls\`, \`available_calls\` + 1)
-          WHERE \`id\` = 1
-        `);
+          UPDATE \`call_concurrency\`
+          SET \`active_calls\` = GREATEST(0, \`active_calls\` - 1),
+              \`updated_at\` = NOW()
+          WHERE \`business_id\` = ?
+        `, [businessId]);
       }
 
       await conn.query(
@@ -750,10 +758,18 @@ class OrderRepository {
    */
   async getBusinessSettings(businessId) {
     const [rows] = await db.query(
-      'SELECT auto_retry, retry_delay_mins, max_retry, callback_url, callback_secret FROM `business_settings` WHERE `id` = ? LIMIT 1',
+      'SELECT auto_retry, retry_delay_mins, max_retry, callback_url, callback_secret, dialyra_token, default_flow_id FROM `business_settings` WHERE `id` = ? LIMIT 1',
       [businessId]
     );
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  async updateExternalOrderStatus(businessId, orderId, externalOrderStatus) {
+    const [result] = await db.query(
+      'UPDATE `orders` SET `external_order_status` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?',
+      [externalOrderStatus, businessId, orderId]
+    );
+    return result.affectedRows > 0;
   }
 }
 

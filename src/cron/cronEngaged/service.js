@@ -32,13 +32,12 @@ class CronEngagedService {
 
     const engagedCalls = await cronEngagedRepo.getEngagedCalls();
     summary.checked = engagedCalls.length;
-    const mainEngineJwt = String(process.env.MAIN_ENGINE_JWT || '').trim();
 
     for (const item of engagedCalls) {
-      // 1. Check if Main Engine already finished the call (missed webhook recovery)
-      if (item.call_id && mainEngineJwt) {
+      // 1. Check if Main Engine already finished the call (missed webhook recovery) using that business's dialyra_token
+      if (item.call_id && item.dialyra_token) {
         try {
-          const engineRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id, mainEngineJwt);
+          const engineRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id, item.dialyra_token);
           const recStatus = engineRecord && String(engineRecord.status || '').toLowerCase();
           if (engineRecord && ['completed', 'ended', 'finished', 'answered', 'no_answer', 'busy', 'failed', 'canceled'].includes(recStatus)) {
             const tv = engineRecord.template_values || {};
@@ -55,12 +54,12 @@ class CronEngagedService {
               business_id: item.business_id,
               internal_order_id: item.order_id
             });
-            console.log(`[EngagedCron] Reconciled Call #${item.call_id} (Order #${item.order_id}) via MAIN_ENGINE_JWT history (${recStatus}).`);
+            console.log(`[EngagedCron] Reconciled Call #${item.call_id} (Order #${item.order_id}) via business X-Dialyra-Access-Token (${recStatus}).`);
             summary.reconciled++;
             continue;
           }
         } catch (lookupErr) {
-          const msg = `[EngagedCron] JWT history lookup failed for Call #${item.call_id} (Order #${item.order_id}): ${lookupErr.message}. Falling through to timeout check.`;
+          const msg = `[EngagedCron] History lookup failed for Call #${item.call_id} (Order #${item.order_id}): ${lookupErr.message}. Falling through to timeout check.`;
           console.warn(msg);
           await logService.logCaution(msg, {
             business_id: item.business_id,
@@ -130,7 +129,7 @@ class CronEngagedService {
       if (lateCallbackWon) {
         // claimTimedOutRow moved the row 'engaged'→'retry' before the callback
         // ran, so the callback's wasEngaged check was false. Release the slot here.
-        await cronEngagedRepo.releaseCapacitySlot();
+        await cronEngagedRepo.releaseCapacitySlot(item.business_id);
         await logService.logCaution(
           `[EngagedCron] Late callback won race for Order #${item.order_id} (Call #${item.call_id}). Slot released by cron.`,
           { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id } }
@@ -139,9 +138,10 @@ class CronEngagedService {
         continue;
       }
 
-      // 7. Commit final retry/fail state & release +1 capacity slot
+      // 7. Commit final retry/fail state & release -1 active_calls slot
       await cronEngagedRepo.finalizeTimedOutCallAndReleaseSlot({
         queueId: item.queue_id,
+        businessId: item.business_id,
         orderId: item.order_id,
         newAttempt,
         shouldRetry,

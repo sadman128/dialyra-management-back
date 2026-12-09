@@ -92,6 +92,8 @@ const webhookLimiter = createRateLimiter({
 });
 
 app.use('/api/v1/auth/login', authLimiter);
+app.use('/api/v1/auth/register', authLimiter);
+app.use('/api/v1/registration', authLimiter);
 app.use('/api/v1/auth/refresh', authLimiter);
 app.use('/api/v1/auth/logout', authLimiter);
 app.use('/api/v1/inbound', webhookLimiter);
@@ -125,8 +127,10 @@ const businessWebhookRoutes = require('./businessWebhooks/routes');
 const businessRoutes = require('./businesses/routes');
 const testToolsRoutes = require('./testTools/routes');
 const dashboardRoutes = require('./dashboard/routes');
+const registrationRoutes = require('./registration/routes');
 
 app.use('/api/v1/auth', authRoutes);
+app.use('/api/v1/registration', registrationRoutes);
 app.use('/api/v1/businesses', businessRoutes);
 app.use('/api/v1/inbound', inboundRoutes);
 app.use('/api/v1/dialyra-callback', callbackRoutes);

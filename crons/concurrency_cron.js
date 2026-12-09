@@ -11,19 +11,17 @@ require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 const db = require('../src/config/database');
 const cronConcurrencyService = require('../src/cron/cronConcurrency/service');
 
-const INTERVAL_MS = Math.max(5000, parseInt(process.env.CONCURRENCY_CRON_INTERVAL_MS, 10) || 15000);
+const INTERVAL_MS = Math.max(60000, parseInt(process.env.CONCURRENCY_CRON_INTERVAL_MS, 10) || 30 * 60 * 1000);
 let stopping = false;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function runLoop() {
-  console.log(`🔵 Concurrency Sync Cron started (independent interval: ${INTERVAL_MS / 1000}s)`);
+  console.log(`🔵 Concurrency Sync Cron started (interval: ${INTERVAL_MS / 60000}m)`);
   while (!stopping) {
     try {
       const status = await cronConcurrencyService.syncCapacity();
-      if (!status.online || status.drifted) {
-        console.log(`[ConcurrencyCron] Online: ${status.online} | Available: ${status.available}/${status.max}`);
-      }
+      console.log(`[ConcurrencyCron] Total: ${status.total} | Synced: ${status.synced} | Zeroed: ${status.zeroed} | Failed: ${status.failed}`);
     } catch (err) {
       console.error('[ConcurrencyCron ERROR]', err.message);
     }

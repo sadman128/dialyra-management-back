@@ -14,6 +14,22 @@ const storeCallback = require('../utils/storeCallback');
 
 class OrderService {
   /**
+   * Resolve mapped action ('no_action' | 'do_call' | 'dont_call') for an external order status.
+   */
+  _resolveExternalStatusAction(business, externalOrderStatus) {
+    if (!externalOrderStatus || !business?.order_status_actions) return 'no_action';
+    try {
+      const map = typeof business.order_status_actions === 'string'
+        ? JSON.parse(business.order_status_actions)
+        : business.order_status_actions;
+      const entry = map && map[String(externalOrderStatus).trim()];
+      const action = entry && typeof entry === 'object' ? entry.action : entry;
+      if (action === 'do_call' || action === 'dont_call') return action;
+    } catch (_) {}
+    return 'no_action';
+  }
+
+  /**
    * Create an inbound order and its items in the database.
    * 
    * @param {Object} business - Business entity from business_settings
@@ -80,14 +96,30 @@ class OrderService {
       } catch (_) {}
     }
 
-    const autoCallOn = (business.call_enabled === 1 || business.call_enabled === true) && !isDnc;
-    const callStatus = isDnc ? 'dnc' : (autoCallOn ? 'queued' : 'no_auto_call');
+    const externalOrderStatus = dto.external_order_status || dto.order?.status || null;
+    const statusAction = this._resolveExternalStatusAction(business, externalOrderStatus);
+
+    let autoCallOn = (business.call_enabled === 1 || business.call_enabled === true) && !isDnc;
+    let callStatus;
+    if (isDnc) {
+      callStatus = 'dnc';
+      autoCallOn = false;
+    } else if (statusAction === 'dont_call') {
+      callStatus = 'call_suppressed';
+      autoCallOn = false;
+    } else if (statusAction === 'do_call') {
+      callStatus = 'queued';
+      autoCallOn = true;
+    } else {
+      callStatus = autoCallOn ? 'queued' : 'no_auto_call';
+    }
     const callDelayMins = Math.max(0, parseInt(business.call_delay_mins, 10) || 0);
 
     // Prepare Order Record Data
     const orderRecord = {
       business_id: businessId,
       external_order_id: externalOrderId,
+      external_order_status: externalOrderStatus,
       customer_name: dto.customer_name,
       customer_phone: normalizedPhone,
       delivery_address: dto.delivery_address || null,
@@ -217,6 +249,7 @@ class OrderService {
         id: order.id,
         businessId: order.business_id,
         externalOrderId: order.external_order_id,
+        externalOrderStatus: order.external_order_status || null,
         customerName: order.customer_name,
         customerPhone: order.customer_phone,
         deliveryAddress: order.delivery_address,
@@ -283,7 +316,7 @@ class OrderService {
       err.status = 404;
       throw err;
     }
-    if (!['no_auto_call', 'pending', 'dnc'].includes(order.call_status)) {
+    if (!['no_auto_call', 'pending', 'dnc', 'call_suppressed'].includes(order.call_status)) {
       const err = new Error(`Flow cannot be changed once order status is '${order.call_status}'.`);
       err.status = 400;
       throw err;
@@ -297,6 +330,64 @@ class OrderService {
   }
 
   /**
+   * Push a new external order status directly to the connected store (/order-status)
+   * and persist it in Dialyra's orders.external_order_status.
+   */
+  async updateExternalOrderStatus(businessId, orderId, externalOrderStatus) {
+    const cleanStatus = String(externalOrderStatus || '').trim();
+    if (!cleanStatus) {
+      const err = new Error('external_order_status is required.');
+      err.status = 400;
+      throw err;
+    }
+
+    const order = await orderRepository.findOrderWithItems(businessId, orderId);
+    if (!order) {
+      const err = new Error(`Order #${orderId} not found.`);
+      err.status = 404;
+      throw err;
+    }
+
+    const businessSettingsService = require('../businessSettings/service');
+    const settings = await businessSettingsService.getSettings(businessId);
+    if (!settings?.callback_url) {
+      const err = new Error('Store Callback URL is not configured in Settings -> Webhooks.');
+      err.status = 400;
+      throw err;
+    }
+
+    const orderStatusUrl = String(settings.callback_url).replace(/\/order-callback(\?.*)?$/i, '/order-status$1');
+    const targetUrl = orderStatusUrl === settings.callback_url
+      ? `${settings.callback_url.replace(/\/+$/, '')}/order-status`
+      : orderStatusUrl;
+
+    const res = await storeCallback.dispatchToUrl(targetUrl, settings.callback_secret, {
+      order_id: order.external_order_id || String(order.id),
+      status: cleanStatus,
+      note: 'Status updated from Dialyra Management.'
+    });
+
+    if (!res.ok) {
+      const err = new Error(`Failed to update store order status (${res.error || `HTTP ${res.statusCode}`}).`);
+      err.status = 502;
+      throw err;
+    }
+
+    await orderRepository.updateExternalOrderStatus(businessId, orderId, cleanStatus);
+
+    await logService.logSuccess(
+      `Updated store external status to '${cleanStatus}' for Order #${orderId} (${order.external_order_id}).`,
+      { business_id: businessId, context: { order_id: orderId, external_order_id: order.external_order_id, external_order_status: cleanStatus } }
+    );
+
+    return {
+      success: true,
+      order_id: String(orderId),
+      external_order_status: cleanStatus
+    };
+  }
+
+  /**
    * Manually enqueue an order with status 'no_auto_call' (or 'pending') into call_queue.
    */
   async enqueueManualCall(businessId, orderId) {
@@ -306,7 +397,7 @@ class OrderService {
       err.status = 404;
       throw err;
     }
-    if (!['no_auto_call', 'pending'].includes(order.call_status)) {
+    if (!['no_auto_call', 'pending', 'call_suppressed'].includes(order.call_status)) {
       const err = new Error(`Order #${orderId} has status '${order.call_status}' and cannot be started as a new manual call.`);
       err.status = 400;
       throw err;
@@ -330,6 +421,7 @@ class OrderService {
   async updateOrderFromWebhook({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId }) {
     const businessId = business.business_id;
     const externalOrderId = String(dto.external_order_id);
+    const externalOrderStatus = dto.external_order_status || dto.order?.status || null;
     const existing = await orderRepository.findByExternalOrderId(businessId, externalOrderId);
     if (!existing) {
       return this.createOrder({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId });
@@ -339,6 +431,7 @@ class OrderService {
       businessId,
       existing.id,
       {
+        external_order_status: externalOrderStatus,
         customer_name: dto.customer_name,
         customer_phone: normalizedPhone,
         delivery_address: dto.delivery_address || null,
@@ -353,26 +446,41 @@ class OrderService {
       return this.restoreOrderFromWebhook({ business, existing, normalizedPhone, resolvedFlowId });
     }
 
-    await logService.logSuccess(
-      `Order #${existing.id} (Vendor #${externalOrderId}) updated via webhook.`,
-      { business_id: businessId, context: { order_id: existing.id, external_order_id: externalOrderId } }
-    );
+    const statusAction = this._resolveExternalStatusAction(business, externalOrderStatus);
+    const terminalOrActive = new Set(['confirmed', 'cancelled', 'transferred', 'dnc', 'deleted', 'calling']);
+    let finalCallStatus = existing.call_status;
+    let updateMessage = 'Order details updated in Dialyra.';
 
-    storeCallback.dispatch(business, {
-      event: 'dialyra.order_updated',
-      order_id: externalOrderId,
-      dialyra_order_id: existing.id,
-      customer_phone: normalizedPhone,
-      call_status: existing.call_status,
-      message: 'Order details updated in Dialyra.'
-    }, existing.id).catch(() => {});
+    if (statusAction === 'dont_call' && !terminalOrActive.has(existing.call_status) && existing.call_status !== 'call_suppressed') {
+      try {
+        await orderRepository.removeFromQueue(businessId, existing.id);
+        finalCallStatus = 'call_suppressed';
+        updateMessage = `Call suppressed: store order status changed to '${externalOrderStatus}'.`;
+      } catch (err) {
+        if (err.status !== 409) throw err;
+      }
+    } else if (
+      statusAction === 'do_call' &&
+      existing.external_order_status !== externalOrderStatus &&
+      ['pending', 'no_auto_call', 'call_suppressed', 'failed'].includes(existing.call_status)
+    ) {
+      await orderRepository.requeueOrderCall(businessId, existing.id, { mode: 'manual' });
+      finalCallStatus = 'queued';
+      updateMessage = `Call queued: store order status changed to '${externalOrderStatus}'.`;
+    }
+
+    await logService.logSuccess(
+      `Order #${existing.id} (Vendor #${externalOrderId}) updated via webhook (${finalCallStatus}).`,
+      { business_id: businessId, context: { order_id: existing.id, external_order_id: externalOrderId, external_order_status: externalOrderStatus, call_status: finalCallStatus } }
+    );
 
     return {
       updated: true,
       orderId: existing.id,
       externalOrderId,
-      callStatus: existing.call_status,
-      message: 'Order updated in Dialyra.'
+      externalOrderStatus,
+      callStatus: finalCallStatus,
+      message: updateMessage
     };
   }
 
@@ -460,14 +568,14 @@ class OrderService {
       throw err;
     }
     await orderRepository.removeFromQueue(businessId, orderId);
-    await logService.logSuccess(`Order #${orderId} (${order.external_order_id}) removed from call_queue (marked no_auto_call).`, {
+    await logService.logSuccess(`Order #${orderId} (${order.external_order_id}) removed from call_queue (marked call_suppressed).`, {
       business_id: businessId,
       context: { order_id: orderId, external_order_id: order.external_order_id }
     });
     return {
       success: true,
       orderId: String(orderId),
-      call_status: 'no_auto_call',
+      call_status: 'call_suppressed',
       message: 'Order removed from call_queue.'
     };
   }
@@ -508,7 +616,8 @@ class OrderService {
         const [delRes] = await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueRow.id]);
         if (delRes.affectedRows > 0 && queueRow.status === 'engaged') {
           await conn.query(
-            'UPDATE `engine_capacity` SET `available_calls` = LEAST(`max_concurrent_calls`, `available_calls` + 1) WHERE `id` = 1'
+            'UPDATE `call_concurrency` SET `active_calls` = GREATEST(0, `active_calls` - 1), `updated_at` = NOW() WHERE `business_id` = ?',
+            [businessId]
           );
         }
       }

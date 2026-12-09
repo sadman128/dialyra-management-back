@@ -96,6 +96,20 @@ router.put('/:id/flow', async (req, res) => {
   }
 });
 
+// PATCH /api/v1/orders/:id/external-status - Push external status update to connected store
+router.patch('/:id/external-status', async (req, res, next) => {
+  try {
+    const result = await orderService.updateExternalOrderStatus(
+      req.businessId,
+      req.params.id,
+      req.body?.external_order_status
+    );
+    res.status(200).json(result);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // POST /api/v1/orders/:id/call - Enqueue a 'no_auto_call' order into call_queue
 router.post('/:id/call', async (req, res) => {
   try {

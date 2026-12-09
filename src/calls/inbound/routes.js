@@ -308,8 +308,102 @@ async function handleInboundWebhook(req, res) {
 }
 
 // -----------------------------------------------------------------------------
+// External Status Sync Handler (/external-status)
+// -----------------------------------------------------------------------------
+async function handleExternalStatusSync(req, res) {
+  const { business_code } = req.params;
+  try {
+    const [rows] = await db.query(
+      'SELECT id, business_code, order_status_actions FROM `business_settings` WHERE `business_code` = ? LIMIT 1',
+      [business_code]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'BUSINESS_NOT_FOUND',
+        message: 'no business found'
+      });
+    }
+
+    const business = rows[0];
+    let existingMap = {};
+    if (business.order_status_actions) {
+      try {
+        existingMap = typeof business.order_status_actions === 'string'
+          ? JSON.parse(business.order_status_actions)
+          : business.order_status_actions;
+      } catch (_) {
+        existingMap = {};
+      }
+    }
+
+    const rawStatuses = req.body?.statuses;
+    const incomingList = [];
+    if (Array.isArray(rawStatuses)) {
+      for (const item of rawStatuses) {
+        if (item && item.key) {
+          incomingList.push({
+            key: String(item.key).trim(),
+            label: String(item.label || item.key).trim()
+          });
+        }
+      }
+    } else if (rawStatuses && typeof rawStatuses === 'object') {
+      for (const [k, label] of Object.entries(rawStatuses)) {
+        const key = String(k).trim();
+        if (key) {
+          incomingList.push({ key, label: String(label || key).trim() });
+        }
+      }
+    } else {
+      return res.status(400).json({
+        success: false,
+        error: 'INVALID_STATUSES',
+        message: 'Request body must contain a statuses array or object.'
+      });
+    }
+
+    const validActions = new Set(['no_action', 'do_call', 'dont_call']);
+    const merged = {};
+    for (const item of incomingList) {
+      if (!item.key) continue;
+      const prevAction = existingMap?.[item.key]?.action;
+      merged[item.key] = {
+        label: item.label,
+        action: validActions.has(prevAction) ? prevAction : 'no_action'
+      };
+    }
+
+    await db.query(
+      'UPDATE `business_settings` SET `order_status_actions` = ?, `updated_at` = NOW() WHERE `id` = ?',
+      [JSON.stringify(merged), business.id]
+    );
+
+    await logService.logSuccess(
+      `Synced ${Object.keys(merged).length} external order statuses for business '${business_code}'.`,
+      { business_id: business.id, context: { count: Object.keys(merged).length, platform: req.body?.platform || 'unknown' } }
+    ).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      synced_count: Object.keys(merged).length,
+      order_status_actions: merged
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      error: 'STATUS_SYNC_FAILED',
+      message: err.message
+    });
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Route Mounts
 // -----------------------------------------------------------------------------
+router.post('/webhook/:platform_tag/:business_code/external-status', handleExternalStatusSync);
+router.post('/webhook/:business_code/external-status', handleExternalStatusSync);
+
 // Primary: Encodes platform & version directly in the path (e.g. /webhook/woocommerce-11-3-1/c9f82a1b)
 router.post('/webhook/:platform_tag/:business_code', handleInboundWebhook);
 

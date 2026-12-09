@@ -218,4 +218,15 @@ function requireBusinessContext(req, res, next) {
   next();
 }
 
-module.exports = { authenticate, authenticateCallback, requireBusinessContext, parseCookieValue };
+function getAuthCookieOptions(req) {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https' || process.env.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: Boolean(isHttps),
+    sameSite: isHttps ? 'none' : 'lax',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  };
+}
+
+module.exports = { authenticate, authenticateCallback, requireBusinessContext, parseCookieValue, getAuthCookieOptions };

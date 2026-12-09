@@ -22,6 +22,7 @@ const ALLOWED_EDGE_FIELDS = ['source_node_id', 'target_node_id', 'condition_type
 // Enforce JWT Authentication and active business context across all flow management endpoints
 router.use(authenticate, requireBusinessContext);
 router.param('id', validateIntParam('id', 'Flow ID'));
+router.param('oldId', validateIntParam('oldId', 'Old Flow ID'));
 router.param('nodeId', validateIntParam('nodeId', 'Flow Node ID'));
 router.param('edgeId', validateIntParam('edgeId', 'Flow Edge ID'));
 
@@ -34,6 +35,25 @@ router.get('/', async (req, res) => {
     return res.status(err.status || 500).json({
       success: false,
       error: 'FLOWS_FETCH_FAILED',
+      message: err.message
+    });
+  }
+});
+
+// POST /api/v1/flows/create-and-publish - Atomically create, validate, and publish flow graph
+router.post('/create-and-publish', requirePlainObject, async (req, res) => {
+  try {
+    const result = await flowService.createAndPublishFlow(
+      req.body,
+      req.externalBusinessId || req.businessId,
+      req.token,
+      req.businessId
+    );
+    return res.status(201).json(result);
+  } catch (err) {
+    return res.status(err.status || 422).json({
+      success: false,
+      error: 'FLOW_CREATE_AND_PUBLISH_FAILED',
       message: err.message
     });
   }
@@ -266,6 +286,26 @@ router.post('/:id/publish', async (req, res) => {
     return res.status(err.status || 422).json({
       success: false,
       error: 'FLOW_PUBLISH_FAILED',
+      message: err.message
+    });
+  }
+});
+
+// POST /api/v1/flows/:id/replace/:oldId - Replace an old published flow after publishing a new version
+router.post('/:id/replace/:oldId', async (req, res) => {
+  try {
+    const result = await flowService.replacePublishedFlow(
+      req.params.id,
+      req.params.oldId,
+      req.externalBusinessId || req.businessId,
+      req.token,
+      req.businessId
+    );
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(err.status || 400).json({
+      success: false,
+      error: 'FLOW_REPLACE_FAILED',
       message: err.message
     });
   }

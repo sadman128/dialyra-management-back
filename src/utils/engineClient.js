@@ -55,14 +55,7 @@ async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60
 }
 
 async function originateCall(payload, timeoutMs = 60000, accessToken = null) {
-  try {
-    return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs, accessToken });
-  } catch (err) {
-    if (err.status === 404) {
-      return await requestEngine('/call', { method: 'POST', body: payload, timeoutMs, accessToken });
-    }
-    throw err;
-  }
+  return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs, accessToken });
 }
 
 async function hangupCall(callId, timeoutMs = 15000, accessToken = null) {

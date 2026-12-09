@@ -75,6 +75,17 @@ class BusinessSettingsService {
       callback_url: raw.callback_url || null,
       callback_secret: raw.callback_secret || null,
       dialyra_token: raw.dialyra_token || null,
+      order_status_actions: (() => {
+        if (!raw.order_status_actions) return {};
+        try {
+          const parsed = typeof raw.order_status_actions === 'string'
+            ? JSON.parse(raw.order_status_actions)
+            : raw.order_status_actions;
+          return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        } catch (_) {
+          return {};
+        }
+      })(),
       dnc_list: parsedDnc,
       calling_hours: {
         schedule_name: primarySchedule ? primarySchedule.name : (raw.schedule_name || 'Standard Calling Hours'),
@@ -177,6 +188,25 @@ class BusinessSettingsService {
     if (payload.platform_version !== undefined) {
       const pv = payload.platform_version ? String(payload.platform_version).trim() : null;
       updates.platform_version = pv;
+    }
+
+    if (payload.order_status_actions !== undefined) {
+      const validActions = new Set(['no_action', 'do_call', 'dont_call']);
+      const rawMap = payload.order_status_actions && typeof payload.order_status_actions === 'object' && !Array.isArray(payload.order_status_actions)
+        ? payload.order_status_actions
+        : {};
+      const cleanMap = {};
+      for (const [k, v] of Object.entries(rawMap)) {
+        const key = String(k).trim();
+        if (!key) continue;
+        const label = typeof v === 'object' && v !== null ? String(v.label || key).trim() : key;
+        const act = typeof v === 'object' && v !== null ? String(v.action || 'no_action') : String(v || 'no_action');
+        cleanMap[key] = {
+          label,
+          action: validActions.has(act) ? act : 'no_action'
+        };
+      }
+      updates.order_status_actions = JSON.stringify(cleanMap);
     }
 
     if (Object.keys(updates).length > 0) {

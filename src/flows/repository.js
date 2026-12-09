@@ -21,10 +21,16 @@ class FlowRepository {
    */
   async _requestMainEngine(path, options = {}) {
     const url = `${MAIN_ENGINE_URL}${path}`;
-    const bearerToken = options.token || MAIN_ENGINE_TOKEN;
+    const rawToken = options.token || MAIN_ENGINE_TOKEN;
+    const isDialyraAccessToken = typeof rawToken === 'string' && rawToken.startsWith('dialyra_');
+    const authHeaders = rawToken
+      ? (isDialyraAccessToken
+          ? { 'X-Dialyra-Access-Token': rawToken }
+          : { 'Authorization': `Bearer ${rawToken}` })
+      : {};
     const headers = {
       'Content-Type': 'application/json',
-      ...(bearerToken ? { 'Authorization': `Bearer ${bearerToken}` } : {}),
+      ...authHeaders,
       ...(options.headers || {})
     };
 
@@ -131,6 +137,7 @@ class FlowRepository {
     return this._requestMainEngine('/flows', {
       method: 'POST',
       body: JSON.stringify(flowData),
+      timeoutMs: 30000,
       token
     });
   }
@@ -184,6 +191,34 @@ class FlowRepository {
         [defId, bizId, delId]
       );
     }
+  }
+
+  /**
+   * Reassign local references (default_flow_id, product_flow_list, pre-queue orders, call_queue)
+   * from an old published flow to a newly published replacement flow.
+   */
+  async migrateFlowReferences(businessId, oldFlowId, newFlowId) {
+    const bizId = Number(businessId);
+    const oldId = Number(oldFlowId);
+    const newId = Number(newFlowId);
+    if (!bizId || !oldId || !newId || oldId === newId) return;
+
+    await db.query(
+      'UPDATE `business_settings` SET `default_flow_id` = ?, `updated_at` = NOW() WHERE `id` = ? AND `default_flow_id` = ?',
+      [newId, bizId, oldId]
+    );
+    await db.query(
+      'UPDATE `product_flow_list` SET `flow_id` = ? WHERE `business_id` = ? AND `flow_id` = ?',
+      [newId, bizId, oldId]
+    );
+    await db.query(
+      "UPDATE `orders` SET `resolved_flow_id` = ? WHERE `business_id` = ? AND `resolved_flow_id` = ? AND `call_status` IN ('no_auto_call', 'pending', 'dnc')",
+      [newId, bizId, oldId]
+    );
+    await db.query(
+      "UPDATE `call_queue` SET `flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `flow_id` = ? AND `status` IN ('queued', 'retry')",
+      [newId, bizId, oldId]
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -311,6 +346,20 @@ class FlowRepository {
     return this._requestMainEngine(`/flows/${flowId}/publish`, {
       method: 'POST',
       ...(payload ? { body: JSON.stringify(payload) } : {}),
+      timeoutMs: 60000,
+      token
+    });
+  }
+
+  /**
+   * Create and publish a complete flow graph atomically in one request.
+   * Proxies to POST /flows/create-and-publish
+   */
+  async createAndPublishFlowInMainEngine(payload, token = null) {
+    return this._requestMainEngine('/flows/create-and-publish', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 60000,
       token
     });
   }

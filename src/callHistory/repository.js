@@ -22,7 +22,7 @@ class CallHistoryRepository {
 
     if (status && status !== 'all') {
       const s = String(status).toLowerCase().trim();
-      if (s === 'confirmed' || s === 'cancelled' || s === 'transferred') {
+      if (['confirmed', 'cancelled', 'transferred', 'agent_call', 'hangup', 'no_input', 'transfer_failed', 'transfer_timeout'].includes(s)) {
         whereSql += ' AND ch.`customer_response` = ?';
         params.push(s);
       } else if (s === 'failed') {

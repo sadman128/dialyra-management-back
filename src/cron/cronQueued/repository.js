@@ -31,12 +31,16 @@ class CronQueuedRepository {
         o.order_total,
         bs.concurrent_calls,
         bs.default_flow_id,
-        bs.dialyra_token
+        bs.dialyra_token,
+        cc.active_calls AS concurrency_active_calls,
+        cc.max_concurrent_calls AS concurrency_max_calls
       FROM \`call_queue\` cq
       INNER JOIN \`orders\` o ON cq.order_id = o.id
       INNER JOIN \`business_settings\` bs ON cq.business_id = bs.id
+      INNER JOIN \`call_concurrency\` cc ON cq.business_id = cc.business_id
       WHERE cq.status = 'queued'
         AND cq.next_attempt_at <= NOW()
+        AND cc.active_calls < cc.max_concurrent_calls
       ORDER BY cq.next_attempt_at ASC, cq.id ASC
     `);
     return rows;
@@ -91,9 +95,10 @@ class CronQueuedRepository {
         [queueId]
       );
 
-      // 4. Atomically decrement global engine capacity
+      // 4. Atomically increment per-business call_concurrency active_calls
       const [capRes] = await conn.query(
-        'UPDATE `engine_capacity` SET `available_calls` = `available_calls` - 1 WHERE `id` = 1 AND `available_calls` > 0'
+        'UPDATE `call_concurrency` SET `active_calls` = `active_calls` + 1, `updated_at` = NOW() WHERE `business_id` = ? AND `active_calls` < `max_concurrent_calls`',
+        [businessId]
       );
       if (capRes.affectedRows === 0) {
         await conn.rollback();
@@ -148,13 +153,18 @@ class CronQueuedRepository {
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
+      const [qRows] = await conn.query(
+        'SELECT `business_id` FROM `call_queue` WHERE `id` = ? FOR UPDATE',
+        [queueId]
+      );
       const [res] = await conn.query(
         'UPDATE `call_queue` SET `status` = \'queued\', `db_time` = NULL, `updated_at` = NOW() WHERE `id` = ? AND `status` = \'engaged\' AND `call_id` IS NULL',
         [queueId]
       );
-      if (res.affectedRows > 0) {
+      if (res.affectedRows > 0 && qRows[0]?.business_id) {
         await conn.query(
-          'UPDATE `engine_capacity` SET `available_calls` = LEAST(`max_concurrent_calls`, `available_calls` + 1) WHERE `id` = 1'
+          'UPDATE `call_concurrency` SET `active_calls` = GREATEST(0, `active_calls` - 1), `updated_at` = NOW() WHERE `business_id` = ?',
+          [qRows[0].business_id]
         );
       }
       await conn.commit();

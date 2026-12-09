@@ -124,6 +124,50 @@ class StoreCallbackDispatcher {
       return { sent: false, error: err.message };
     }
   }
+
+  /**
+   * Synchronously POST a payload to an explicit URL with Dialyra auth headers.
+   * Used for direct store actions (e.g., updating WooCommerce order status).
+   *
+   * @param {string} url
+   * @param {string|null} secret
+   * @param {Object} data
+   * @returns {Promise<{ok: boolean, statusCode?: number, error?: string}>}
+   */
+  async dispatchToUrl(url, secret, data) {
+    try {
+      await assertPublicWebhookTarget(url);
+      const payloadString = JSON.stringify({
+        ...data,
+        timestamp: data.timestamp || formatBdIsoTimestamp()
+      });
+
+      const headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Dialyra-Voice-Engine/1.0'
+      };
+
+      if (secret) {
+        const token = String(secret).trim();
+        if (token) {
+          headers['X-Dialyra-Callback-Token'] = token;
+          const signature = crypto.createHmac('sha256', token).update(payloadString).digest('hex');
+          headers['X-Dialyra-Signature'] = `sha256=${signature}`;
+        }
+      }
+
+      const res = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: payloadString,
+        signal: AbortSignal.timeout(8000)
+      });
+
+      return { ok: res.ok, statusCode: res.status };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
 }
 
 module.exports = new StoreCallbackDispatcher();

@@ -71,14 +71,14 @@ class CronEngagedRepository {
    *
    * @param {Object} params
    */
-  async finalizeTimedOutCallAndReleaseSlot({ queueId, orderId, newAttempt, shouldRetry, retryDelayMins }) {
+  async finalizeTimedOutCallAndReleaseSlot({ queueId, businessId, orderId, newAttempt, shouldRetry, retryDelayMins }) {
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
 
       // Lock call_queue row if it still exists (a late terminal callback may have deleted it after claimTimedOutRow)
       const [queueRows] = await conn.query(
-        'SELECT `id`, `status` FROM `call_queue` WHERE `id` = ? FOR UPDATE',
+        'SELECT `id`, `business_id`, `status` FROM `call_queue` WHERE `id` = ? FOR UPDATE',
         [queueId]
       );
 
@@ -117,12 +117,16 @@ class CronEngagedRepository {
         }
       }
 
-      // Release global engine capacity slot (+1)
-      await conn.query(`
-        UPDATE \`engine_capacity\`
-        SET \`available_calls\` = LEAST(\`max_concurrent_calls\`, \`available_calls\` + 1)
-        WHERE \`id\` = 1
-      `);
+      // Release per-business call_concurrency slot (-1) only if queue row was still present
+      const targetBizId = queueRows[0]?.business_id || businessId;
+      if (queueRows.length > 0 && targetBizId) {
+        await conn.query(`
+          UPDATE \`call_concurrency\`
+          SET \`active_calls\` = GREATEST(0, \`active_calls\` - 1),
+              \`updated_at\` = NOW()
+          WHERE \`business_id\` = ?
+        `, [targetBizId]);
+      }
 
       await conn.commit();
     } catch (err) {
@@ -134,13 +138,15 @@ class CronEngagedRepository {
   }
 
   /**
-   * Release one global engine capacity slot (+1).
+   * Release one per-business call_concurrency slot (-1).
    * Used when claimTimedOutRow already consumed the 'engaged' state before a
    * late callback could observe it, leaving the slot unreleased.
    */
-  async releaseCapacitySlot() {
+  async releaseCapacitySlot(businessId) {
+    if (!businessId) return;
     await db.query(
-      'UPDATE `engine_capacity` SET `available_calls` = LEAST(`max_concurrent_calls`, `available_calls` + 1) WHERE `id` = 1'
+      'UPDATE `call_concurrency` SET `active_calls` = GREATEST(0, `active_calls` - 1), `updated_at` = NOW() WHERE `business_id` = ?',
+      [businessId]
     );
   }
 

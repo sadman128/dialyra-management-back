@@ -21,6 +21,7 @@ const { MAIN_ENGINE_URL } = require('../config/env');
 const DEFAULT_REVOCATION_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_REVOKED_TOKENS = 50000;
 const revokedTokens = new Map();
+const freshUserSessions = new Map();
 
 function hashToken(token) {
   return crypto.createHash('sha256').update(String(token)).digest('hex');
@@ -52,8 +53,39 @@ class AuthService {
     return MAIN_ENGINE_URL;
   }
 
+  cacheFreshUserSession(token, user) {
+    if (!token || !user || !user.id) return;
+    if (freshUserSessions.size >= MAX_REVOKED_TOKENS) {
+      const oldestKey = freshUserSessions.keys().next().value;
+      if (oldestKey) freshUserSessions.delete(oldestKey);
+    }
+    freshUserSessions.set(hashToken(String(token).trim()), {
+      user: {
+        id: user.id,
+        full_name: user.full_name,
+        email: user.email,
+        role: user.role,
+        allowed_business_ids: Array.isArray(user.allowed_business_ids) ? user.allowed_business_ids : []
+      },
+      expiresAt: extractJwtExpiryMs(String(token).trim())
+    });
+  }
+
+  getFreshUserSession(token) {
+    if (!token || typeof token !== 'string') return null;
+    const key = hashToken(token.trim());
+    const entry = freshUserSessions.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      freshUserSessions.delete(key);
+      return null;
+    }
+    return entry.user;
+  }
+
   revokeToken(token) {
     if (!token || typeof token !== 'string') return;
+    freshUserSessions.delete(hashToken(token.trim()));
     const now = Date.now();
     // Prune expired entries if cache grows
     if (revokedTokens.size >= MAX_REVOKED_TOKENS) {
@@ -188,6 +220,10 @@ class AuthService {
         ]
       : fetchedBusinesses;
 
+    if (businesses.length === 0) {
+      this.cacheFreshUserSession(accessToken, user);
+    }
+
     // 3. Ensure local business_settings exist for each business in the background
     setImmediate(() => {
       this.ensureLocalBusinessSettings(businesses, user?.id || null).catch((err) => {
@@ -285,6 +321,9 @@ class AuthService {
         }));
       }
     } catch (err) {
+      if (err.status === 404 || err.status === 403) {
+        return [];
+      }
       // Only permit login-payload fallback when explicitly authorized by Main Engine's login response or dev offline mode
       if (!fallbackBusiness && !this._allowDevMockAuth()) {
         if (err.status) throw err;
@@ -324,11 +363,15 @@ class AuthService {
             const [dup] = await db.query('SELECT id FROM business_settings WHERE business_code = ? LIMIT 1', [secretCode]);
             if (dup.length === 0) break;
           }
-          await db.query(`
+          const [insertRes] = await db.query(`
             INSERT INTO business_settings (
               external_business_id, user_id, business_code, domain, default_country_code, default_flow_id, call_enabled
             ) VALUES (?, ?, ?, ?, '+880', 0, 1)
           `, [b.id, userId, secretCode, b.domain || `${b.slug}.com`]);
+          if (insertRes?.insertId) {
+            const cronConcurrencyService = require('../cron/cronConcurrency/service');
+            await cronConcurrencyService.syncBusinessCapacity(insertRes.insertId).catch(() => {});
+          }
         }
       } catch (err) {
         console.error(`[AUTH] Failed to sync local business_settings for external_business_id #${b.id}:`, err.message);
@@ -405,6 +448,12 @@ class AuthService {
       const user = res && res.user && typeof res.user === 'object' ? res.user : res;
       return user;
     } catch (err) {
+      if (err.status === 403 || err.status === 404) {
+        const cachedFreshUser = this.getFreshUserSession(token);
+        if (cachedFreshUser) {
+          return cachedFreshUser;
+        }
+      }
       if (err.status) {
         // Main Engine explicitly rejected the token (e.g., 401 Unauthorized, 403 Forbidden)
         throw err;

@@ -8,7 +8,15 @@ const logService = require('../log/service');
 class BusinessesService {
   async listBusinesses(token, user) {
     const userId = user.role === 'superuser' ? null : user.id;
-    const res = await businessesRepository.listBusinesses(token, userId);
+    let res;
+    try {
+      res = await businessesRepository.listBusinesses(token, userId);
+    } catch (err) {
+      if (err.status === 403 || err.status === 404) {
+        return { items: [] };
+      }
+      throw err;
+    }
     const items = Array.isArray(res) ? res : (res.items || res.data || []);
     const flowService = require('../flows/service');
 

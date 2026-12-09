@@ -284,6 +284,47 @@ class FlowService {
     };
   }
 
+  /**
+   * Replace an old published flow with a newly published flow:
+   * migrates default_flow_id, product assignments, pending orders, and queued calls,
+   * then archives/deletes the old flow in Main Engine.
+   */
+  async replacePublishedFlow(newFlowId, oldFlowId, businessId, token = null, localBusinessId = businessId) {
+    const newId = Number(newFlowId);
+    const oldId = Number(oldFlowId);
+    if (!newId || !oldId || newId === oldId) {
+      return { success: true, replaced: false };
+    }
+
+    if (businessId) {
+      await this.getFlow(newId, businessId, token);
+      await this.getFlow(oldId, businessId, token);
+    }
+
+    if (localBusinessId) {
+      await flowRepository.migrateFlowReferences(localBusinessId, oldId, newId);
+    }
+
+    this._clearFlowCache(oldId);
+    this._clearFlowCache(newId);
+    await flowRepository.deleteFlowFromMainEngine(oldId, token);
+
+    await logService.logSuccess(
+      `Published Flow #${newId} replaced previous Flow #${oldId} (migrated default/product references).`,
+      {
+        business_id: businessId,
+        context: { new_flow_id: newId, old_flow_id: oldId }
+      }
+    );
+
+    return {
+      success: true,
+      replaced: true,
+      new_flow_id: newId,
+      old_flow_id: oldId
+    };
+  }
+
   // ---------------------------------------------------------------------------
   // Flow Graph: Nodes Proxy & Dev Fallback
   // ---------------------------------------------------------------------------
@@ -668,6 +709,70 @@ class FlowService {
       };
     }
   }
+
+  /**
+   * Create and publish a flow graph atomically in Main Engine (WP-Dialyra parity).
+   * Optionally replaces an older flow (migrating default_flow_id & product assignments and deleting the old flow).
+   */
+  async createAndPublishFlow(payload, businessId, token = null, localBusinessId = businessId) {
+    const flowMeta = payload?.flow || {};
+    const flowName = String(flowMeta.name || 'Order Confirmation Flow').trim();
+    const dedupeKey = `${Number(businessId) || 0}:${flowName.toLowerCase()}`;
+    if (!this._inFlightPublish) this._inFlightPublish = new Map();
+    if (this._inFlightPublish.has(dedupeKey)) {
+      return this._inFlightPublish.get(dedupeKey);
+    }
+
+    const work = (async () => {
+    const mainPayload = {
+      flow: {
+        business_id: Number(businessId),
+        name: flowName,
+        description: String(flowMeta.description || '').trim()
+      },
+      start_node_key: String(payload?.start_node_key || ''),
+      nodes: Array.isArray(payload?.nodes) ? payload.nodes : [],
+      edges: Array.isArray(payload?.edges) ? payload.edges : []
+    };
+
+    const result = await flowRepository.createAndPublishFlowInMainEngine(mainPayload, token);
+    const newFlowId = Number(result?.flow?.id ?? result?.id ?? result?.flow_id ?? 0);
+
+    const replaceIds = [payload?.replace_flow_id, payload?.cleanup_draft_id]
+      .map((v) => Number(v))
+      .filter((v) => v > 0 && v !== newFlowId);
+    const uniqueReplaceIds = Array.from(new Set(replaceIds));
+
+    for (const oldId of uniqueReplaceIds) {
+      if (localBusinessId && newFlowId) {
+        await flowRepository.migrateFlowReferences(localBusinessId, oldId, newFlowId).catch(() => {});
+      }
+      this._clearFlowCache(oldId);
+      await flowRepository.deleteFlowFromMainEngine(oldId, token).catch(() => {});
+    }
+
+    if (newFlowId) {
+      this._clearFlowCache(newFlowId);
+    }
+
+    await logService.logSuccess(
+      `Flow "${mainPayload.flow.name}" created and published atomically (Flow #${newFlowId || 'N/A'}).`,
+      {
+        business_id: businessId,
+        context: { flow_id: newFlowId, replaced_flow_ids: uniqueReplaceIds }
+      }
+    );
+
+    return result;
+    })();
+
+    this._inFlightPublish.set(dedupeKey, work);
+    try {
+      return await work;
+    } finally {
+      this._inFlightPublish.delete(dedupeKey);
+    }
+  }
   /**
    * Dynamically resolves a customer's pressed DTMF key against the IVR Flow definition.
    * Checks flow-level mappings, node branch configs, edge transitions, and custom keys
@@ -793,9 +898,209 @@ class FlowService {
 
     // 5. Unrecognized keypress for this flow
     return {
-      outcome: `unrecognized_${rawKey}`,
+      outcome: 'invalid_input',
       isTerminal: false
     };
+  }
+
+  /**
+   * Resolve an ordered multi-menu DTMF sequence + runtime timeline by walking the
+   * actual flow graph from start_node_id.
+   *
+   * @param {number|string} flowId
+   * @param {Array<string>} dtmfSequence
+   * @param {Object} [opts]
+   * @param {Object} [opts.timeline]
+   * @param {string|null} [opts.token]
+   * @param {number|null} [opts.businessId]
+   * @returns {Promise<{ outcome: string, isTerminal: boolean, targetNodeId?: number }>}
+   */
+  async resolveDtmfSequence(flowId, dtmfSequence = [], opts = {}) {
+    const seq = (Array.isArray(dtmfSequence) ? dtmfSequence : [dtmfSequence])
+      .map((d) => String(d ?? '').trim())
+      .filter(Boolean);
+    const { timeline = null, token = null, businessId = null } = opts || {};
+
+    const actions = Array.isArray(timeline?.actions) ? timeline.actions : [];
+    const seenTransferKeys = new Set();
+    const transferOutcomes = [];
+    for (const a of actions) {
+      if (!a) continue;
+      const t = a.event_type || a.payload?.event_type;
+      if (t !== 'transfer_connected' && t !== 'transfer_failed' && t !== 'transfer_timeout') {
+        continue;
+      }
+      // Deduplicate runtime + ami shadow copies for the same transfer_session_id
+      const txSessionId = a.payload?.transfer_session_id ?? a.payload?.trace_id ?? a.timestamp ?? '';
+      const dedupeKey = `${t}:${txSessionId}`;
+      if (txSessionId && seenTransferKeys.has(dedupeKey)) continue;
+      if (txSessionId) seenTransferKeys.add(dedupeKey);
+      transferOutcomes.push(t);
+    }
+    const hasTransferConnected = transferOutcomes.includes('transfer_connected');
+    const hangupAction = [...actions].reverse().find((a) => a && a.event_type === 'hangup_detected');
+    const flowFailedAction = [...actions]
+      .reverse()
+      .find((a) => a && (a.event_type === 'flow.failed' || a.event_type === 'call.failed'));
+    const terminalVerdict = hangupAction
+      ? 'hangup'
+      : (flowFailedAction ? 'failed' : (transferOutcomes.length > 0 && !hasTransferConnected ? 'transfer_failed' : 'no_input'));
+
+    if (seq.length === 0) {
+      if (hasTransferConnected) return { outcome: 'transferred', isTerminal: true };
+      if (hangupAction) return { outcome: 'hangup', isTerminal: false };
+      if (flowFailedAction || transferOutcomes.length > 0) return { outcome: 'failed', isTerminal: false };
+      return { outcome: 'no_input', isTerminal: false };
+    }
+
+    const fid = Number(flowId) || 101;
+    let flow = null;
+    try {
+      flow = await this.getFlow(fid, businessId, token);
+    } catch (_) {
+      flow = null;
+    }
+
+    let nodes = [];
+    let edges = [];
+    try {
+      const rawNodes = (flow && flow.nodes !== undefined) ? flow.nodes : await this.getFlowNodes(fid, businessId, token).catch(() => []);
+      nodes = Array.isArray(rawNodes) ? rawNodes : (Array.isArray(rawNodes?.items) ? rawNodes.items : (Array.isArray(rawNodes?.data) ? rawNodes.data : []));
+      const rawEdges = (flow && flow.edges !== undefined) ? flow.edges : await this.getFlowEdges(fid, businessId, token).catch(() => []);
+      edges = Array.isArray(rawEdges) ? rawEdges : (Array.isArray(rawEdges?.items) ? rawEdges.items : (Array.isArray(rawEdges?.data) ? rawEdges.data : []));
+    } catch (_) {}
+
+    if (nodes.length === 0 || edges.length === 0) {
+      if (hasTransferConnected) return { outcome: 'transferred', isTerminal: true };
+      if (hangupAction || flowFailedAction || transferOutcomes.length > 0) {
+        return { outcome: terminalVerdict, isTerminal: false };
+      }
+      return this.resolveDtmfIntent(fid, seq[seq.length - 1]);
+    }
+
+    const nodeById = new Map();
+    const nodeByKey = new Map();
+    for (const n of nodes) {
+      if (n.id != null) nodeById.set(String(n.id), n);
+      if (n.node_key) nodeByKey.set(String(n.node_key), n);
+    }
+
+    const getTargetNode = (edge) => {
+      if (!edge) return null;
+      if (edge.target_node_id != null && nodeById.has(String(edge.target_node_id))) {
+        return nodeById.get(String(edge.target_node_id));
+      }
+      if (edge.target_node_key && nodeByKey.has(String(edge.target_node_key))) {
+        return nodeByKey.get(String(edge.target_node_key));
+      }
+      return null;
+    };
+
+    const getOutgoingEdges = (node) =>
+      edges
+        .filter((e) => {
+          const matchId = node.id != null && e.source_node_id != null && String(e.source_node_id) === String(node.id);
+          const matchKey = node.node_key && e.source_node_key && String(e.source_node_key) === String(node.node_key);
+          return matchId || matchKey;
+        })
+        .sort((a, b) => Number(a.priority || 1) - Number(b.priority || 1));
+
+    let current =
+      (flow?.start_node_id != null && nodeById.get(String(flow.start_node_id))) ||
+      nodes.find((n) => n.is_start) ||
+      nodeByKey.get('menu_main_menu_message') ||
+      nodes[0];
+
+    let seqIdx = 0;
+    let lastOutcome = null;
+    let transferIdx = 0;
+    const MAX_STEPS = 100;
+
+    for (let step = 0; step < MAX_STEPS && current; step++) {
+      const nType = String(current.node_type || '').toLowerCase();
+      const cfg = current.config || {};
+      const outEdges = getOutgoingEdges(current);
+
+      if (nType === 'set_variable') {
+        const key = String(cfg.key || '').toLowerCase();
+        const val = String(cfg.value || cfg.variables?.order_action || '').toLowerCase().trim();
+        if (key === 'order_action' || cfg.variables?.order_action !== undefined) {
+          if (val === 'confirmed' || val === 'confirm') lastOutcome = 'confirmed';
+          else if (val === 'cancelled' || val === 'cancel') lastOutcome = 'cancelled';
+        }
+        const nextEdge = outEdges.find((e) => String(e.condition_type || 'always') === 'always') || outEdges[0];
+        current = getTargetNode(nextEdge);
+        continue;
+      }
+
+      if (nType === 'transfer_call') {
+        if (transferIdx < transferOutcomes.length) {
+          const txOutcome = transferOutcomes[transferIdx++];
+          if (txOutcome === 'transfer_connected') {
+            return { outcome: 'transferred', isTerminal: true, targetNodeId: current.id };
+          }
+          const failEdge = outEdges.find((e) => String(e.condition_type || '') === txOutcome) ||
+            outEdges.find((e) => ['transfer_failed', 'transfer_timeout'].includes(String(e.condition_type || '')));
+          if (failEdge) {
+            current = getTargetNode(failEdge);
+            continue;
+          }
+          return { outcome: hangupAction ? 'hangup' : txOutcome, isTerminal: false, targetNodeId: current.id };
+        }
+        if (hasTransferConnected) {
+          return { outcome: 'transferred', isTerminal: true, targetNodeId: current.id };
+        }
+        if (hangupAction) {
+          return { outcome: 'hangup', isTerminal: false, targetNodeId: current.id };
+        }
+        if (flowFailedAction) {
+          return { outcome: 'failed', isTerminal: false, targetNodeId: current.id };
+        }
+        return { outcome: 'transferred', isTerminal: true, targetNodeId: current.id };
+      }
+
+      if (nType === 'gather_input') {
+        if (seqIdx >= seq.length) {
+          return lastOutcome
+            ? { outcome: lastOutcome, isTerminal: ['confirmed', 'cancelled', 'transferred'].includes(lastOutcome) }
+            : { outcome: terminalVerdict, isTerminal: false };
+        }
+        const digit = seq[seqIdx++];
+        const dtmfEdge = outEdges.find(
+          (e) => String(e.condition_type || '') === 'dtmf' && String(e.condition_value || '').trim() === digit
+        );
+        if (dtmfEdge) {
+          current = getTargetNode(dtmfEdge);
+          continue;
+        }
+        const invalidEdge = outEdges.find((e) => String(e.condition_type || '') === 'invalid_input');
+        if (invalidEdge) {
+          current = getTargetNode(invalidEdge);
+          continue;
+        }
+        return {
+          outcome: terminalVerdict !== 'no_input' ? terminalVerdict : 'invalid_input',
+          isTerminal: false
+        };
+      }
+
+      if (nType === 'hangup') {
+        if (lastOutcome) {
+          return { outcome: lastOutcome, isTerminal: ['confirmed', 'cancelled', 'transferred'].includes(lastOutcome) };
+        }
+        return { outcome: hangupAction ? 'hangup' : 'failed', isTerminal: false };
+      }
+
+      const alwaysEdge = outEdges.find((e) => String(e.condition_type || 'always') === 'always') || outEdges[0];
+      current = getTargetNode(alwaysEdge);
+    }
+
+    if (hasTransferConnected) return { outcome: 'transferred', isTerminal: true };
+    if (lastOutcome) {
+      return { outcome: lastOutcome, isTerminal: ['confirmed', 'cancelled', 'transferred'].includes(lastOutcome) };
+    }
+    return { outcome: terminalVerdict, isTerminal: false };
+    return this.resolveDtmfIntent(fid, seq[seq.length - 1]);
   }
 }
 

@@ -50,7 +50,8 @@ class BusinessSettingsRepository {
       'domain', 'default_country_code', 'timezone', 'call_enabled',
       'inbound_call_enabled', 'instant_call', 'concurrent_calls', 'auto_retry',
       'retry_delay_mins', 'call_delay_mins', 'max_retry', 'default_flow_id',
-      'callback_url', 'callback_secret', 'platform', 'platform_version'
+      'callback_url', 'callback_secret', 'platform', 'platform_version',
+      'order_status_actions'
     ];
 
     const updates = [];
@@ -59,7 +60,11 @@ class BusinessSettingsRepository {
     for (const key of allowed) {
       if (fields[key] !== undefined) {
         updates.push(`\`${key}\` = ?`);
-        values.push(fields[key]);
+        if (key === 'order_status_actions' && fields[key] !== null && typeof fields[key] === 'object') {
+          values.push(JSON.stringify(fields[key]));
+        } else {
+          values.push(fields[key]);
+        }
       }
     }
 
@@ -428,7 +433,7 @@ class BusinessSettingsRepository {
           body: JSON.stringify(businessFields)
         });
         if (!res.ok) {
-          const errBody = await res.json().catch(() => ({}));
+          const errBody = await safeParseJsonResponse(res);
           const err = new Error(errBody.message || errBody.error || `Failed to update business (${res.status})`);
           err.status = res.status;
           throw err;
