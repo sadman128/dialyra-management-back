@@ -7,11 +7,14 @@ venv/
 .venv/
 vendor/
 
-# Build outputs
+# Build outputs & Playwright
 dist/
 build/
 out/
 *.log
+playwright-report/
+test-results/
+blob-report/
 
 # OS and Editor files
 .DS_Store

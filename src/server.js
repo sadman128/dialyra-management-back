@@ -3,7 +3,8 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
-const { validateEnv } = require('./config/env');
+const { validateEnv, envInt, envStr } = require('./config/env');
+const logService = require('./log/service');
 
 validateEnv();
 
@@ -17,6 +18,35 @@ if (process.env.TRUST_PROXY !== undefined && process.env.TRUST_PROXY !== '') {
     : (process.env.TRUST_PROXY === 'false' ? false : (parseInt(process.env.TRUST_PROXY, 10) || false));
   app.set('trust proxy', tp);
 }
+
+// Global HTTP Request/Response Footprint Logger (captures all requests including CORS, 429, malformed JSON, 404, 500)
+app.use((req, res, next) => {
+  const startNs = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationMs = Number((Number(process.hrtime.bigint() - startNs) / 1e6).toFixed(2));
+    const status = res.statusCode;
+    const type = status >= 500 ? 'error' : (status >= 400 ? 'caution' : 'request');
+    const urlPath = req.originalUrl || req.url || '';
+    const businessId = req.businessId || req.externalBusinessId || null;
+
+    void logService.log(type, `${req.method} ${urlPath} -> ${status} (${durationMs}ms)`, {
+      business_id: businessId,
+      context: {
+        method: req.method,
+        path: urlPath,
+        status,
+        duration_ms: durationMs,
+        ip: req.ip || null,
+        user_id: req.user?.id || null,
+        user_email: req.user?.email || null,
+        query: req.query && Object.keys(req.query).length ? req.query : undefined,
+        body: req.body && typeof req.body === 'object' && Object.keys(req.body).length ? req.body : undefined,
+        error: res.locals.__error || undefined
+      }
+    });
+  });
+  next();
+});
 
 // Security headers (equivalent to baseline Helmet protections with zero dependency overhead)
 app.use((_req, res, next) => {
@@ -48,18 +78,23 @@ app.use(cors({
 }));
 
 // Lightweight bounded sliding-window rate limiter
-function createRateLimiter({ windowMs = 60000, max = 120, keyPrefix = 'rl' } = {}) {
+const RATE_LIMIT_WINDOW_MS = envInt('RATE_LIMIT_WINDOW_MS', 60000, { min: 1000 });
+const RATE_LIMIT_DEFAULT_MAX = envInt('RATE_LIMIT_DEFAULT_MAX', 120, { min: 1 });
+const RATE_LIMIT_MAX_KEYS = envInt('RATE_LIMIT_MAX_KEYS', 10000, { min: 100 });
+const BODY_SIZE_LIMIT = envStr('BODY_SIZE_LIMIT', '2mb');
+
+function createRateLimiter({ windowMs = RATE_LIMIT_WINDOW_MS, max = RATE_LIMIT_DEFAULT_MAX, keyPrefix = 'rl' } = {}) {
   const hits = new Map();
   return (req, res, next) => {
     const now = Date.now();
     const key = `${keyPrefix}:${req.ip || 'unknown'}`;
     let entry = hits.get(key);
     if (!entry || entry.resetAt <= now) {
-      if (hits.size > 10000) {
+      if (hits.size > RATE_LIMIT_MAX_KEYS) {
         for (const [k, v] of hits.entries()) {
           if (v.resetAt <= now) hits.delete(k);
         }
-        if (hits.size > 10000) {
+        if (hits.size > RATE_LIMIT_MAX_KEYS) {
           const oldestKey = hits.keys().next().value;
           if (oldestKey) hits.delete(oldestKey);
         }
@@ -81,13 +116,13 @@ function createRateLimiter({ windowMs = 60000, max = 120, keyPrefix = 'rl' } = {
 }
 
 const authLimiter = createRateLimiter({
-  windowMs: 60000,
-  max: parseInt(process.env.AUTH_RATE_LIMIT_MAX, 10) || 60,
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: envInt('AUTH_RATE_LIMIT_MAX', 60, { min: 1 }),
   keyPrefix: 'auth'
 });
 const webhookLimiter = createRateLimiter({
-  windowMs: 60000,
-  max: parseInt(process.env.WEBHOOK_RATE_LIMIT_MAX, 10) || 600,
+  windowMs: RATE_LIMIT_WINDOW_MS,
+  max: envInt('WEBHOOK_RATE_LIMIT_MAX', 600, { min: 1 }),
   keyPrefix: 'webhook'
 });
 
@@ -101,12 +136,12 @@ app.use('/api/v1/dialyra-callback', webhookLimiter);
 app.use('/api/v1/calls/callback', webhookLimiter);
 
 app.use(express.json({
-  limit: '2mb',
+  limit: BODY_SIZE_LIMIT,
   verify: (req, _res, buf) => {
     req.rawBody = buf;
   }
 }));
-app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+app.use(express.urlencoded({ extended: true, limit: BODY_SIZE_LIMIT }));
 
 // Routes
 const authRoutes = require('./auth/routes');
@@ -188,6 +223,13 @@ app.use((req, res, next) => {
 
 // Global Error Handler (Handles malformed JSON, Multer limit errors, unhandled rejections)
 app.use((err, req, res, next) => {
+  res.locals.__error = {
+    name: err.name || 'Error',
+    code: err.code || null,
+    message: err.message || 'Unknown error',
+    stack: err.stack || null
+  };
+
   if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
     return res.status(400).json({
       success: false,
@@ -222,6 +264,9 @@ if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`🚀 Dialyra Backend Middleware running on http://localhost:${PORT}`);
     console.log(`📡 Health endpoint available at: http://localhost:${PORT}/help`);
+    void logService.log('info', `Dialyra Backend Middleware running on http://localhost:${PORT}`, {
+      context: { port: PORT, health_url: `http://localhost:${PORT}/help` }
+    });
   });
 }
 

@@ -7,8 +7,10 @@
  */
 
 const db = require('../../config/database');
-const { MAIN_ENGINE_URL } = require('../../config/env');
+const { MAIN_ENGINE_URL, envInt } = require('../../config/env');
 const { safeParseJsonResponse } = require('../../utils/engineClient');
+
+const CONCURRENCY_ENGINE_TIMEOUT_MS = envInt('CONCURRENCY_ENGINE_TIMEOUT_MS', 15000, { min: 1000 });
 
 class CronConcurrencyRepository {
   async listBusinessesForSync() {
@@ -35,7 +37,7 @@ class CronConcurrencyRepository {
         'Content-Type': 'application/json',
         'X-Dialyra-Access-Token': String(dialyraToken).trim()
       },
-      signal: AbortSignal.timeout(15000)
+      signal: AbortSignal.timeout(CONCURRENCY_ENGINE_TIMEOUT_MS)
     });
 
     const data = await safeParseJsonResponse(res);

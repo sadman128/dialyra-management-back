@@ -13,8 +13,9 @@
 
 const billingRepository = require('./repository');
 const logService = require('../log/service');
+const { envInt } = require('../config/env');
 
-const BALANCE_CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes per user
+const BALANCE_CACHE_TTL_MS = envInt('BILLING_BALANCE_CACHE_TTL_MS', 30 * 60 * 1000, { min: 1000 }); // 30 minutes per user
 const userBalanceCache = new Map();
 
 class BillingService {

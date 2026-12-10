@@ -36,7 +36,6 @@ async function handleInboundWebhook(req, res) {
   const { business_code, platform_tag } = req.params;
   req.platform_tag = platform_tag || null;
   const topic = req.headers['x-wc-webhook-topic'] || req.headers['x-shopify-topic'] || req.headers['x-webhook-topic'] || req.body?.event || req.body?.topic || 'unknown';
-  console.log(`[INBOUND] ${req.method} ${req.originalUrl} | platform=${platform_tag || 'auto'} | business_code=${business_code} | topic=${topic}`, JSON.stringify(req.body || {}));
 
   // ---------------------------------------------------------------------------
   // 🔒 STEP 1: STRICT SECURITY GATE - Validate Business Secret Code in Database

@@ -10,6 +10,10 @@
  */
 
 const db = require('../config/database');
+const { envInt } = require('../config/env');
+
+const DASHBOARD_RECENT_CALLS_LIMIT = envInt('DASHBOARD_RECENT_CALLS_LIMIT', 5, { min: 1 });
+const DASHBOARD_RECENT_CALLS_MAX = envInt('DASHBOARD_RECENT_CALLS_MAX', 20, { min: 1 });
 
 class DashboardRepository {
   /**
@@ -207,8 +211,8 @@ class DashboardRepository {
    * @param {number} limit 
    * @returns {Promise<Array<Object>>}
    */
-  async getRecentCalls(businessId, limit = 5) {
-    const safeLimit = Math.max(1, Math.min(20, parseInt(limit, 10) || 5));
+  async getRecentCalls(businessId, limit = DASHBOARD_RECENT_CALLS_LIMIT) {
+    const safeLimit = Math.max(1, Math.min(DASHBOARD_RECENT_CALLS_MAX, parseInt(limit, 10) || DASHBOARD_RECENT_CALLS_LIMIT));
     const targetBusinessId = parseInt(businessId, 10) || 1;
 
     const [rows] = await db.query(`

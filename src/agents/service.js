@@ -9,6 +9,13 @@
 const agentsRepository = require('./repository');
 const logService = require('../log/service');
 const { sanitizeId, pickAllowed } = require('../utils/validation');
+const { envInt } = require('../config/env');
+
+const AGENT_DEFAULT_MAX_CONCURRENT_CALLS = envInt('AGENT_DEFAULT_MAX_CONCURRENT_CALLS', 1, { min: 1 });
+const AGENT_MAX_CONCURRENT_CALLS = envInt('AGENT_MAX_CONCURRENT_CALLS', 20, { min: 1 });
+const AGENT_CALL_DEFAULT_TIMEOUT_SEC = envInt('AGENT_CALL_DEFAULT_TIMEOUT_SEC', 30, { min: 5 });
+const AGENT_CALL_MIN_TIMEOUT_SEC = envInt('AGENT_CALL_MIN_TIMEOUT_SEC', 5, { min: 1 });
+const AGENT_CALL_MAX_TIMEOUT_SEC = envInt('AGENT_CALL_MAX_TIMEOUT_SEC', 120, { min: 5 });
 
 const devAgents = new Map([
   [1, {
@@ -216,9 +223,11 @@ class AgentsService {
       err.status = 400;
       throw err;
     }
-    const maxCalls = payload.max_concurrent_calls !== undefined ? parseInt(payload.max_concurrent_calls, 10) : 1;
-    if (Number.isNaN(maxCalls) || maxCalls < 1 || maxCalls > 20) {
-      const err = new Error('max_concurrent_calls must be between 1 and 20.');
+    const maxCalls = payload.max_concurrent_calls !== undefined
+      ? parseInt(payload.max_concurrent_calls, 10)
+      : AGENT_DEFAULT_MAX_CONCURRENT_CALLS;
+    if (Number.isNaN(maxCalls) || maxCalls < 1 || maxCalls > AGENT_MAX_CONCURRENT_CALLS) {
+      const err = new Error(`max_concurrent_calls must be between 1 and ${AGENT_MAX_CONCURRENT_CALLS}.`);
       err.status = 400;
       throw err;
     }
@@ -353,7 +362,10 @@ class AgentsService {
     if (toType === 'external_number') {
       to = to.replace(/[\s\-()]/g, '').replace(/^\+?88(01[3-9]\d{8})$/, '$1');
     }
-    const timeoutSeconds = Math.max(5, Math.min(120, Number(payload.timeout_seconds || 30)));
+    const timeoutSeconds = Math.max(
+      AGENT_CALL_MIN_TIMEOUT_SEC,
+      Math.min(AGENT_CALL_MAX_TIMEOUT_SEC, Number(payload.timeout_seconds || AGENT_CALL_DEFAULT_TIMEOUT_SEC))
+    );
 
     if (!fromExtension) {
       const err = new Error('from_extension (agent SIP extension) is required.');

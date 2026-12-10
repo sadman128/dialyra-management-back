@@ -10,6 +10,7 @@ const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 const db = require('../src/config/database');
 const cronConcurrencyService = require('../src/cron/cronConcurrency/service');
+const logService = require('../src/log/service');
 
 const INTERVAL_MS = Math.max(60000, parseInt(process.env.CONCURRENCY_CRON_INTERVAL_MS, 10) || 30 * 60 * 1000);
 let stopping = false;
@@ -18,12 +19,13 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function runLoop() {
   console.log(`🔵 Concurrency Sync Cron started (interval: ${INTERVAL_MS / 60000}m)`);
+  void logService.log('info', `[ConcurrencyCron] Started (interval: ${INTERVAL_MS / 60000}m)`);
   while (!stopping) {
     try {
       const status = await cronConcurrencyService.syncCapacity();
-      console.log(`[ConcurrencyCron] Total: ${status.total} | Synced: ${status.synced} | Zeroed: ${status.zeroed} | Failed: ${status.failed}`);
+      void logService.log('info', `[ConcurrencyCron] Synced`, { context: status });
     } catch (err) {
-      console.error('[ConcurrencyCron ERROR]', err.message);
+      await logService.logError(`[ConcurrencyCron ERROR] ${err.message}`, { context: { error: err } });
     }
     if (!stopping) await sleep(INTERVAL_MS);
   }
@@ -32,7 +34,8 @@ async function runLoop() {
 async function shutdown(sig) {
   if (stopping) return;
   stopping = true;
-  console.log(`\n🛑 [ConcurrencyCron] ${sig} received. Closing DB...`);
+  await logService.log('info', `[ConcurrencyCron] ${sig} received. Closing DB...`);
+  await logService.flush();
   await db.close().catch(() => {});
   process.exit(0);
 }

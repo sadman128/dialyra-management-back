@@ -9,6 +9,9 @@ const cronRetryRepo = require('./repository');
 const businessSettingsService = require('../../businessSettings/service');
 const logService = require('../../log/service');
 const storeCallback = require('../../utils/storeCallback');
+const { envInt } = require('../../config/env');
+
+const CRON_ORIGINATE_TIMEOUT_MS = envInt('CRON_ORIGINATE_TIMEOUT_MS', 60000, { min: 1000 });
 
 const BACKEND_CALLBACK_BASE = process.env.BACKEND_PUBLIC_URL || `http://127.0.0.1:${process.env.PORT || 5000}`;
 const pendingDispatches = new Set();
@@ -67,7 +70,7 @@ class CronRetryService {
         }
       };
 
-      const dispatchPromise = cronRetryRepo.originateCall(payload, 60000, item.dialyra_token || null)
+      const dispatchPromise = cronRetryRepo.originateCall(payload, CRON_ORIGINATE_TIMEOUT_MS, item.dialyra_token || null)
         .then(async (ack) => {
           const callId = ack.call_session_id || ack.call_id || fallbackSessionId;
           await cronRetryRepo.saveEngagedCallId(item.queue_id, item.order_id, callId);
@@ -78,7 +81,7 @@ class CronRetryService {
               context: { queue_id: item.queue_id, order_id: item.order_id, call_id: callId, prior_attempts: item.attempt_count }
             }
           );
-          storeCallback.dispatch(item.business_id, {
+          await storeCallback.dispatch(item.business_id, {
             event: 'dialyra.call_engaged',
             order_id: extOrderId,
             dialyra_order_id: item.order_id,
@@ -97,7 +100,7 @@ class CronRetryService {
               context: { queue_id: item.queue_id, order_id: item.order_id, error: err.message }
             }
           );
-          storeCallback.dispatch(item.business_id, {
+          await storeCallback.dispatch(item.business_id, {
             event: 'dialyra.call_origination_failed',
             order_id: extOrderId,
             dialyra_order_id: item.order_id,

@@ -7,6 +7,10 @@
 
 const db = require('../config/database');
 const { parseOptionalIsoDate } = require('../utils/validation');
+const { envInt } = require('../config/env');
+
+const PAGINATION_DEFAULT_LIMIT = envInt('PAGINATION_DEFAULT_LIMIT', 20, { min: 1 });
+const PAGINATION_MAX_LIMIT = envInt('PAGINATION_MAX_LIMIT', 100, { min: 1 });
 
 class CallHistoryRepository {
   /**
@@ -67,9 +71,9 @@ class CallHistoryRepository {
    * @param {Object} options 
    * @returns {Promise<Array<Object>>}
    */
-  async listCalls(businessId, { page = 1, limit = 20, status, response, search, startDate, endDate } = {}) {
+  async listCalls(businessId, { page = 1, limit = PAGINATION_DEFAULT_LIMIT, status, response, search, startDate, endDate } = {}) {
     const validPage = Math.max(1, parseInt(page, 10) || 1);
-    const validLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+    const validLimit = Math.min(PAGINATION_MAX_LIMIT, Math.max(1, parseInt(limit, 10) || PAGINATION_DEFAULT_LIMIT));
     const offset = (validPage - 1) * validLimit;
 
     const { whereSql, params } = this._buildFilterWhere(businessId, {

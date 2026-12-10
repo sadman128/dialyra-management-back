@@ -6,6 +6,10 @@
  */
 
 const db = require('../config/database');
+const { envInt } = require('../config/env');
+
+const PAGINATION_DEFAULT_LIMIT = envInt('PAGINATION_DEFAULT_LIMIT', 20, { min: 1 });
+const PAGINATION_MAX_LIMIT = envInt('PAGINATION_MAX_LIMIT', 100, { min: 1 });
 
 class OrderRepository {
   /**
@@ -152,9 +156,9 @@ class OrderRepository {
    * List paginated orders for a business.
    * Optimized: Computes exact total count in the same query using COUNT(*) OVER() window function.
    */
-  async listOrders(businessId, { page = 1, limit = 20, status, search } = {}) {
+  async listOrders(businessId, { page = 1, limit = PAGINATION_DEFAULT_LIMIT, status, search } = {}) {
     const validPage = Math.max(1, parseInt(page, 10) || 1);
-    const validLimit = Math.min(100, Math.max(1, parseInt(limit, 10) || 20));
+    const validLimit = Math.min(PAGINATION_MAX_LIMIT, Math.max(1, parseInt(limit, 10) || PAGINATION_DEFAULT_LIMIT));
     const offset = (validPage - 1) * validLimit;
 
     let whereClause = 'WHERE `business_id` = ?';
@@ -316,6 +320,14 @@ class OrderRepository {
   /**
    * Requeue an order for a manual call retry.
    */
+  async getQueueEntryByOrderId(orderId) {
+    const [rows] = await db.query(
+      'SELECT id, status FROM `call_queue` WHERE `order_id` = ? LIMIT 1',
+      [orderId]
+    );
+    return rows.length > 0 ? rows[0] : null;
+  }
+
   async requeueOrderCall(businessId, orderId, opts = {}) {
     const mode = opts.mode || 'retry';
     const conn = await db.getConnection();
@@ -352,7 +364,10 @@ class OrderRepository {
           err.status = 409;
           throw err;
         }
-      } else if (['confirmed', 'cancelled', 'transferred', 'dnc', 'queued', 'calling'].includes(o.call_status)) {
+      } else if (
+        ['confirmed', 'cancelled', 'transferred', 'dnc', 'calling'].includes(o.call_status) ||
+        (o.call_status === 'queued' && queueRows.length > 0)
+      ) {
         const err = new Error(`Order #${orderId} has status '${o.call_status}' and cannot be retried.`);
         err.status = 409;
         throw err;
@@ -445,7 +460,7 @@ class OrderRepository {
    * @param {Object} data
    * @returns {Promise<boolean>}
    */
-  async updateOrderCallOutcome(orderId, { orderCallStatus, attemptCount, shouldRetry, delayMins = 5 }) {
+  async updateOrderCallOutcome(orderId, { orderCallStatus, attemptCount, shouldRetry, delayMins = 5, externalOrderStatus = null }) {
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
@@ -472,20 +487,22 @@ class OrderRepository {
           await conn.query(`
             UPDATE \`orders\`
             SET \`call_status\` = ?,
+                \`external_order_status\` = COALESCE(?, \`external_order_status\`),
                 \`retry_count\` = ?,
                 \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
                 \`updated_at\` = NOW()
             WHERE \`id\` = ?
-          `, [orderCallStatus, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
+          `, [orderCallStatus, externalOrderStatus, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
         } else {
           await conn.query(`
             UPDATE \`orders\`
             SET \`call_status\` = ?,
+                \`external_order_status\` = COALESCE(?, \`external_order_status\`),
                 \`retry_count\` = ?,
                 \`next_retry_at\` = NULL,
                 \`updated_at\` = NOW()
             WHERE \`id\` = ?
-          `, [orderCallStatus, attemptCount, orderId]);
+          `, [orderCallStatus, externalOrderStatus, attemptCount, orderId]);
         }
 
         if (shouldRetry && qRows.length > 0) {

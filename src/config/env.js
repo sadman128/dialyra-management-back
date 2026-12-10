@@ -44,6 +44,20 @@ function validateEnv(env = process.env) {
   }
 }
 
+function envInt(name, fallback, { min = -Infinity, max = Infinity } = {}) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = parseInt(String(raw), 10);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function envStr(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  return String(raw).trim();
+}
+
 const MAIN_ENGINE_URL = process.env.DIALYRA_API_BASE_URL || '';
 
-module.exports = { validateEnv, MAIN_ENGINE_URL };
+module.exports = { validateEnv, MAIN_ENGINE_URL, envInt, envStr };

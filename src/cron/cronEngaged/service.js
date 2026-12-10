@@ -11,8 +11,9 @@ const callHistoryService = require('../../callHistory/service');
 const callbackService = require('../../calls/callback/service');
 const logService = require('../../log/service');
 const storeCallback = require('../../utils/storeCallback');
+const { envInt } = require('../../config/env');
 
-const ENGAGED_TIMEOUT_SECONDS = 300; // 5 minutes max wait for response
+const ENGAGED_TIMEOUT_SECONDS = envInt('ENGAGED_TIMEOUT_SECONDS', 300, { min: 10 }); // 5 minutes max wait for response
 
 class CronEngagedService {
   /**
@@ -54,7 +55,10 @@ class CronEngagedService {
               business_id: item.business_id,
               internal_order_id: item.order_id
             });
-            console.log(`[EngagedCron] Reconciled Call #${item.call_id} (Order #${item.order_id}) via business X-Dialyra-Access-Token (${recStatus}).`);
+            await logService.logSuccess(
+              `[EngagedCron] Reconciled Call #${item.call_id} (Order #${item.order_id}) via business X-Dialyra-Access-Token (${recStatus}).`,
+              { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, status: recStatus } }
+            );
             summary.reconciled++;
             continue;
           }

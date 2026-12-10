@@ -13,6 +13,9 @@
  */
 
 const crypto = require('crypto');
+const { envInt } = require('../config/env');
+const STORE_CALLBACK_TIMEOUT_MS = envInt('STORE_CALLBACK_TIMEOUT_MS', 5000, { min: 500 });
+const STORE_DISPATCH_TIMEOUT_MS = envInt('STORE_DISPATCH_TIMEOUT_MS', 8000, { min: 500 });
 const db = require('../config/database');
 const orderRepository = require('../orders/repository');
 const { assertPublicWebhookTarget } = require('./urlSecurity');
@@ -108,7 +111,7 @@ class StoreCallbackDispatcher {
         method: 'POST',
         headers,
         body: payloadString,
-        signal: AbortSignal.timeout(5000)
+        signal: AbortSignal.timeout(STORE_CALLBACK_TIMEOUT_MS)
       });
 
       if (internalOrderId) {
@@ -160,7 +163,7 @@ class StoreCallbackDispatcher {
         method: 'POST',
         headers,
         body: payloadString,
-        signal: AbortSignal.timeout(8000)
+        signal: AbortSignal.timeout(STORE_DISPATCH_TIMEOUT_MS)
       });
 
       return { ok: res.ok, statusCode: res.status };

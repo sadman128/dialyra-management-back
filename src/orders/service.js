@@ -316,8 +316,14 @@ class OrderService {
       err.status = 404;
       throw err;
     }
-    if (!['no_auto_call', 'pending', 'dnc', 'call_suppressed'].includes(order.call_status)) {
-      const err = new Error(`Flow cannot be changed once order status is '${order.call_status}'.`);
+    if (['queued', 'calling', 'engaged', 'confirmed', 'cancelled', 'transferred'].includes(order.call_status)) {
+      const err = new Error(`Flow cannot be changed while order status is '${order.call_status}'.`);
+      err.status = 400;
+      throw err;
+    }
+    const queueEntry = await orderRepository.getQueueEntryByOrderId(orderId);
+    if (queueEntry && ['queued', 'engaged'].includes(queueEntry.status)) {
+      const err = new Error(`Flow cannot be changed while order is '${queueEntry.status}' in call queue.`);
       err.status = 400;
       throw err;
     }
@@ -375,15 +381,26 @@ class OrderService {
 
     await orderRepository.updateExternalOrderStatus(businessId, orderId, cleanStatus);
 
+    let queuedNow = false;
+    const statusAction = this._resolveExternalStatusAction(settings, cleanStatus);
+    if (statusAction === 'do_call' && !['confirmed', 'cancelled', 'transferred', 'dnc', 'deleted', 'calling'].includes(order.call_status)) {
+      const existingQueue = await orderRepository.getQueueEntryByOrderId(orderId);
+      if (!existingQueue) {
+        await orderRepository.requeueOrderCall(businessId, orderId, { mode: 'retry' });
+        queuedNow = true;
+      }
+    }
+
     await logService.logSuccess(
       `Updated store external status to '${cleanStatus}' for Order #${orderId} (${order.external_order_id}).`,
-      { business_id: businessId, context: { order_id: orderId, external_order_id: order.external_order_id, external_order_status: cleanStatus } }
+      { business_id: businessId, context: { order_id: orderId, external_order_id: order.external_order_id, external_order_status: cleanStatus, queued: queuedNow } }
     );
 
     return {
       success: true,
       order_id: String(orderId),
-      external_order_status: cleanStatus
+      external_order_status: cleanStatus,
+      queued: queuedNow
     };
   }
 
@@ -461,12 +478,14 @@ class OrderService {
       }
     } else if (
       statusAction === 'do_call' &&
-      existing.external_order_status !== externalOrderStatus &&
-      ['pending', 'no_auto_call', 'call_suppressed', 'failed'].includes(existing.call_status)
+      !terminalOrActive.has(existing.call_status)
     ) {
-      await orderRepository.requeueOrderCall(businessId, existing.id, { mode: 'manual' });
-      finalCallStatus = 'queued';
-      updateMessage = `Call queued: store order status changed to '${externalOrderStatus}'.`;
+      const existingQueue = await orderRepository.getQueueEntryByOrderId(existing.id);
+      if (!existingQueue) {
+        await orderRepository.requeueOrderCall(businessId, existing.id, { mode: 'retry' });
+        finalCallStatus = 'queued';
+        updateMessage = `Call queued: external status '${externalOrderStatus}' is mapped to do_call.`;
+      }
     }
 
     await logService.logSuccess(
@@ -737,12 +756,21 @@ class OrderService {
       }
     }
 
-    // 2. Commit Order & Queue State Atomically in Order Repository (+ release engine slot if engaged)
+    // 2. Sync external_order_status when merchant callback will update store status
+    const externalStatusMap = {
+      confirmed: 'dialyra-confirm',
+      failed: 'dialyra-failed',
+      cancelled: 'dialyra-cancelled'
+    };
+    const syncedExternalStatus = settings.callback_url ? (externalStatusMap[orderCallStatus] || null) : null;
+
+    // 3. Commit Order & Queue State Atomically in Order Repository (+ release engine slot if engaged)
     await orderRepository.updateOrderCallOutcome(order.id, {
       orderCallStatus,
       attemptCount: attemptNumber,
       shouldRetry,
-      delayMins
+      delayMins,
+      externalOrderStatus: syncedExternalStatus
     });
 
     // 3. Log Order Transition

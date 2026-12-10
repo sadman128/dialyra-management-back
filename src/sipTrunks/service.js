@@ -14,6 +14,7 @@
 const sipTrunkRepository = require('./repository');
 const logService = require('../log/service');
 const { pickAllowed } = require('../utils/validation');
+const { envInt } = require('../config/env');
 
 const ALLOWED_TRUNK_FIELDS = ['name', 'carrier', 'host', 'port', 'transport', 'username', 'password', 'scope', 'is_active', 'status', 'max_concurrent_calls'];
 
@@ -43,7 +44,7 @@ let publicHealthCache = {
   label: 'Dialyra online',
   last_checked: 0
 };
-const CACHE_TTL_MS = 15000;
+const CACHE_TTL_MS = envInt('SIP_HEALTH_CACHE_TTL_MS', 15000, { min: 1000 });
 
 class SipTrunkService {
   _requireBusinessId(businessId) {

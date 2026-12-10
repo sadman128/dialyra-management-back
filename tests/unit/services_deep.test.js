@@ -428,9 +428,9 @@ describe('Phase 1.7: Deep Service & Cron Unit Tests (Isolated Mocks)', () => {
   it('cronEngagedService reconciles missed webhooks, preserves active <300s, hangs up & retries >=300s', async () => {
     silenceLogs();
     mock.method(cronEngagedRepo, 'getEngagedCalls', async () => [
-      { queue_id: 1, business_id: 1, order_id: 101, call_id: 'cs-done', elapsed_seconds: 40, attempt_count: 0, auto_retry: 1, max_retry: 2 },
-      { queue_id: 2, business_id: 1, order_id: 102, call_id: 'cs-live', elapsed_seconds: 120, attempt_count: 0, auto_retry: 1, max_retry: 2 },
-      { queue_id: 3, business_id: 1, order_id: 103, call_id: 'cs-stuck', elapsed_seconds: 310, attempt_count: 1, auto_retry: 1, max_retry: 2, retry_delay_mins: 5 }
+      { queue_id: 1, business_id: 1, order_id: 101, call_id: 'cs-done', dialyra_token: 'tok_1', elapsed_seconds: 40, attempt_count: 0, auto_retry: 1, max_retry: 2 },
+      { queue_id: 2, business_id: 1, order_id: 102, call_id: 'cs-live', dialyra_token: 'tok_1', elapsed_seconds: 120, attempt_count: 0, auto_retry: 1, max_retry: 2 },
+      { queue_id: 3, business_id: 1, order_id: 103, call_id: 'cs-stuck', dialyra_token: 'tok_1', elapsed_seconds: 310, attempt_count: 1, auto_retry: 1, max_retry: 2, retry_delay_mins: 5 }
     ]);
 
     mock.method(cronEngagedRepo, 'fetchEngineCallHistory', async (cid) => {
@@ -459,35 +459,35 @@ describe('Phase 1.7: Deep Service & Cron Unit Tests (Isolated Mocks)', () => {
     assert.equal(finalized.shouldRetry, true);
   });
 
-  it('cronConcurrencyService syncs SIP trunk totals online and trips circuit breaker offline', async () => {
+  it('cronConcurrencyService syncs per-business call_concurrency and zeroes missing/failed tokens', async () => {
     silenceLogs();
-    mock.method(cronConcurrencyRepo, 'getCurrentCapacity', async () => ({ max_concurrent_calls: 20, available_calls: 15 }));
-    mock.method(cronConcurrencyRepo, 'fetchMainEngineTrunks', async () => ({
-      items: [
-        { id: 1, is_active: true, max_concurrent_calls: 12, active_calls: 2 },
-        { id: 2, is_active: true, max_concurrent_calls: 8, active_calls: 1 },
-        { id: 3, is_active: false, max_concurrent_calls: 50, active_calls: 0 }
-      ]
-    }));
-    let updated = null;
-    mock.method(cronConcurrencyRepo, 'updateCapacity', async (max, avail) => { updated = { max, avail }; });
+    mock.method(cronConcurrencyRepo, 'listBusinessesForSync', async () => [
+      { id: 1, external_business_id: 5, dialyra_token: 'tok_biz_1' },
+      { id: 2, external_business_id: 6, dialyra_token: null }
+    ]);
+    mock.method(cronConcurrencyRepo, 'fetchActiveCallCapacity', async (extId) => {
+      if (extId === 5) return { active_calls: 3, max_concurrent_calls: 5 };
+      throw new Error('Unexpected call');
+    });
+    const upserts = [];
+    mock.method(cronConcurrencyRepo, 'upsertBusinessConcurrency', async (bizId, extId, active, max, ok) => {
+      upserts.push({ bizId, extId, active, max, ok });
+    });
 
-    const onlineRes = await cronConcurrencyService.syncCapacity();
-    assert.equal(onlineRes.online, true);
-    assert.equal(onlineRes.max, 20);
-    assert.equal(onlineRes.active, 3);
-    assert.equal(onlineRes.available, 17);
-    assert.deepEqual(updated, { max: 20, avail: 17 });
+    const res = await cronConcurrencyService.syncCapacity(0);
+    assert.equal(res.synced, 1);
+    assert.equal(res.zeroed, 1);
+    assert.equal(res.failed, 0);
+    assert.deepEqual(upserts[0], { bizId: 1, extId: 5, active: 3, max: 5, ok: true });
+    assert.deepEqual(upserts[1], { bizId: 2, extId: 6, active: 0, max: 0, ok: true });
 
-    // Engine unreachable -> sets available_calls = 0
-    mock.method(cronConcurrencyRepo, 'fetchMainEngineTrunks', async () => { throw new Error('ECONNREFUSED'); });
-    let zeroCalled = false;
-    mock.method(cronConcurrencyRepo, 'setCapacityZero', async () => { zeroCalled = true; });
-
-    const offlineRes = await cronConcurrencyService.syncCapacity();
-    assert.equal(offlineRes.online, false);
-    assert.equal(offlineRes.available, 0);
-    assert.equal(zeroCalled, true);
+    // Engine unreachable -> records failure without crashing
+    mock.method(cronConcurrencyRepo, 'listBusinessesForSync', async () => [
+      { id: 1, external_business_id: 5, dialyra_token: 'tok_biz_1' }
+    ]);
+    mock.method(cronConcurrencyRepo, 'fetchActiveCallCapacity', async () => { throw new Error('ECONNREFUSED'); });
+    const offlineRes = await cronConcurrencyService.syncCapacity(0);
+    assert.equal(offlineRes.failed, 1);
   });
 
   it('startup validateEnv, urlSecurity & shared validation helpers fail closed on misconfig and SSRF', async () => {
@@ -495,9 +495,9 @@ describe('Phase 1.7: Deep Service & Cron Unit Tests (Isolated Mocks)', () => {
     const { validateSafeWebhookUrl } = require('../../src/utils/urlSecurity');
     const { parseOptionalIsoDate, pickAllowed, sanitizeId } = require('../../src/utils/validation');
 
-    assert.throws(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'tok_calls_originate_local_dev' }), /real DIALYRA_ACCESS_TOKEN/);
-    assert.throws(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'real_tok' }), /DIALYRA_CALLBACK_SECRET/);
-    assert.doesNotThrow(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_ACCESS_TOKEN: 'real_tok', DIALYRA_CALLBACK_SECRET: 'cb_sec' }));
+    assert.throws(() => validateEnv({ NODE_ENV: 'production', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root' }), /DIALYRA_API_BASE_URL/);
+    assert.throws(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root' }), /DIALYRA_CALLBACK_SECRET/);
+    assert.doesNotThrow(() => validateEnv({ NODE_ENV: 'production', DIALYRA_API_BASE_URL: 'https://api.example.com', CORS_ORIGINS: 'https://app.example.com', DB_HOST: 'localhost', DB_NAME: 'x', DB_USER: 'root', DIALYRA_CALLBACK_SECRET: 'cb_sec' }));
 
     assert.throws(() => validateSafeWebhookUrl('ftp://example.com/a', { allowPrivate: false }), /http/);
     assert.throws(() => validateSafeWebhookUrl('http://[::1]/a', { allowPrivate: false }), /private/);

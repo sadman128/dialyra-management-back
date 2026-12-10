@@ -17,9 +17,10 @@ const db = require('../config/database');
 const logService = require('../log/service');
 
 const { safeParseJsonResponse } = require('../utils/engineClient');
-const { MAIN_ENGINE_URL } = require('../config/env');
-const DEFAULT_REVOCATION_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_REVOKED_TOKENS = 50000;
+const { MAIN_ENGINE_URL, envInt } = require('../config/env');
+const DEFAULT_REVOCATION_TTL_MS = envInt('AUTH_REVOCATION_TTL_MS', 24 * 60 * 60 * 1000, { min: 1000 });
+const MAX_REVOKED_TOKENS = envInt('AUTH_MAX_REVOKED_TOKENS', 50000, { min: 100 });
+const AUTH_ENGINE_TIMEOUT_MS = envInt('AUTH_ENGINE_TIMEOUT_MS', 15000, { min: 1000 });
 const revokedTokens = new Map();
 const freshUserSessions = new Map();
 
@@ -128,7 +129,7 @@ class AuthService {
         method: options.method || 'GET',
         headers,
         body: options.body ? JSON.stringify(options.body) : undefined,
-        signal: AbortSignal.timeout(options.timeoutMs || 15000)
+        signal: AbortSignal.timeout(options.timeoutMs || AUTH_ENGINE_TIMEOUT_MS)
       });
 
       const data = await safeParseJsonResponse(res);

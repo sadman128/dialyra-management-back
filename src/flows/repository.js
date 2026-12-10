@@ -12,7 +12,11 @@
 const db = require('../config/database');
 const { safeParseJsonResponse } = require('../utils/engineClient');
 
-const { MAIN_ENGINE_URL } = require('../config/env');
+const { MAIN_ENGINE_URL, envInt } = require('../config/env');
+
+const FLOWS_ENGINE_TIMEOUT_MS = envInt('FLOWS_ENGINE_TIMEOUT_MS', 15000, { min: 1000 });
+const FLOWS_SYNC_TIMEOUT_MS = envInt('FLOWS_SYNC_TIMEOUT_MS', 30000, { min: 1000 });
+const FLOWS_PUBLISH_TIMEOUT_MS = envInt('FLOWS_PUBLISH_TIMEOUT_MS', 60000, { min: 1000 });
 const MAIN_ENGINE_TOKEN = process.env.MAIN_ENGINE_ACCESS_TOKEN || process.env.DIALYRA_ACCESS_TOKEN || '';
 
 class FlowRepository {
@@ -40,7 +44,7 @@ class FlowRepository {
       delete fetchOpts.timeoutMs;
       const res = await fetch(url, {
         ...fetchOpts,
-        signal: AbortSignal.timeout(options.timeoutMs || 15000)
+        signal: AbortSignal.timeout(options.timeoutMs || FLOWS_ENGINE_TIMEOUT_MS)
       });
 
       const data = await safeParseJsonResponse(res);
@@ -137,7 +141,7 @@ class FlowRepository {
     return this._requestMainEngine('/flows', {
       method: 'POST',
       body: JSON.stringify(flowData),
-      timeoutMs: 30000,
+      timeoutMs: FLOWS_SYNC_TIMEOUT_MS,
       token
     });
   }
@@ -212,7 +216,7 @@ class FlowRepository {
       [newId, bizId, oldId]
     );
     await db.query(
-      "UPDATE `orders` SET `resolved_flow_id` = ? WHERE `business_id` = ? AND `resolved_flow_id` = ? AND `call_status` IN ('no_auto_call', 'pending', 'dnc')",
+      'UPDATE `orders` SET `resolved_flow_id` = ? WHERE `business_id` = ? AND `resolved_flow_id` = ?',
       [newId, bizId, oldId]
     );
     await db.query(
@@ -346,7 +350,7 @@ class FlowRepository {
     return this._requestMainEngine(`/flows/${flowId}/publish`, {
       method: 'POST',
       ...(payload ? { body: JSON.stringify(payload) } : {}),
-      timeoutMs: 60000,
+      timeoutMs: FLOWS_PUBLISH_TIMEOUT_MS,
       token
     });
   }
@@ -359,7 +363,7 @@ class FlowRepository {
     return this._requestMainEngine('/flows/create-and-publish', {
       method: 'POST',
       body: JSON.stringify(payload),
-      timeoutMs: 60000,
+      timeoutMs: FLOWS_PUBLISH_TIMEOUT_MS,
       token
     });
   }

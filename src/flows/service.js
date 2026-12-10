@@ -743,16 +743,20 @@ class FlowService {
       .filter((v) => v > 0 && v !== newFlowId);
     const uniqueReplaceIds = Array.from(new Set(replaceIds));
 
-    for (const oldId of uniqueReplaceIds) {
-      if (localBusinessId && newFlowId) {
-        await flowRepository.migrateFlowReferences(localBusinessId, oldId, newFlowId).catch(() => {});
-      }
-      this._clearFlowCache(oldId);
-      await flowRepository.deleteFlowFromMainEngine(oldId, token).catch(() => {});
-    }
-
     if (newFlowId) {
       this._clearFlowCache(newFlowId);
+    }
+
+    if (uniqueReplaceIds.length > 0) {
+      setImmediate(async () => {
+        for (const oldId of uniqueReplaceIds) {
+          if (localBusinessId && newFlowId) {
+            await flowRepository.migrateFlowReferences(localBusinessId, oldId, newFlowId).catch(() => {});
+          }
+          this._clearFlowCache(oldId);
+          await flowRepository.deleteFlowFromMainEngine(oldId, token).catch(() => {});
+        }
+      });
     }
 
     await logService.logSuccess(

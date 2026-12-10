@@ -5,7 +5,12 @@
  * Handles HTTP transport and AbortSignal timeouts to Asterisk / Main Engine.
  */
 
-const { MAIN_ENGINE_URL } = require('../config/env');
+const { MAIN_ENGINE_URL, envInt } = require('../config/env');
+const ENGINE_DEFAULT_TIMEOUT_MS = envInt('ENGINE_DEFAULT_TIMEOUT_MS', 60000, { min: 1000 });
+const ENGINE_ORIGINATE_TIMEOUT_MS = envInt('ENGINE_ORIGINATE_TIMEOUT_MS', 60000, { min: 1000 });
+const ENGINE_HANGUP_TIMEOUT_MS = envInt('ENGINE_HANGUP_TIMEOUT_MS', 15000, { min: 1000 });
+const ENGINE_HISTORY_TIMEOUT_MS = envInt('ENGINE_HISTORY_TIMEOUT_MS', 15000, { min: 1000 });
+const ENGINE_SIP_TRUNKS_TIMEOUT_MS = envInt('ENGINE_SIP_TRUNKS_TIMEOUT_MS', 15000, { min: 1000 });
 const INTERNAL_API_KEY = process.env.DIALYRA_ACCESS_TOKEN || process.env.DIALYRA_API_KEY || '';
 
 async function safeParseJsonResponse(res) {
@@ -24,7 +29,7 @@ async function safeParseJsonResponse(res) {
   }
 }
 
-async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60000, accessToken = null, bearer = true } = {}) {
+async function requestEngine(path, { method = 'GET', body = null, timeoutMs = ENGINE_DEFAULT_TIMEOUT_MS, accessToken = null, bearer = true } = {}) {
   const baseUrl = MAIN_ENGINE_URL;
   const tok = accessToken || INTERNAL_API_KEY;
   const headers = {
@@ -54,11 +59,11 @@ async function requestEngine(path, { method = 'GET', body = null, timeoutMs = 60
   return data || {};
 }
 
-async function originateCall(payload, timeoutMs = 60000, accessToken = null) {
+async function originateCall(payload, timeoutMs = ENGINE_ORIGINATE_TIMEOUT_MS, accessToken = null) {
   return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs, accessToken });
 }
 
-async function hangupCall(callId, timeoutMs = 15000, accessToken = null) {
+async function hangupCall(callId, timeoutMs = ENGINE_HANGUP_TIMEOUT_MS, accessToken = null) {
   try {
     return await requestEngine(`/runtime/calls/${encodeURIComponent(callId)}/hangup`, { method: 'POST', timeoutMs, accessToken });
   } catch (err) {
@@ -69,7 +74,7 @@ async function hangupCall(callId, timeoutMs = 15000, accessToken = null) {
   }
 }
 
-async function fetchCallHistoryBySession(callSessionId, timeoutMs = 15000, accessToken = null) {
+async function fetchCallHistoryBySession(callSessionId, timeoutMs = ENGINE_HISTORY_TIMEOUT_MS, accessToken = null) {
   try {
     return await requestEngine(`/calls/history?call_session_id=${encodeURIComponent(callSessionId)}`, { method: 'GET', timeoutMs, accessToken, bearer: true });
   } catch (err) {
@@ -78,7 +83,7 @@ async function fetchCallHistoryBySession(callSessionId, timeoutMs = 15000, acces
   }
 }
 
-async function fetchSipTrunks(timeoutMs = 15000) {
+async function fetchSipTrunks(timeoutMs = ENGINE_SIP_TRUNKS_TIMEOUT_MS) {
   return requestEngine('/sip-trunks', { method: 'GET', timeoutMs });
 }
 

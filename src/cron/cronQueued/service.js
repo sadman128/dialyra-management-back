@@ -9,6 +9,9 @@ const cronQueuedRepo = require('./repository');
 const businessSettingsService = require('../../businessSettings/service');
 const logService = require('../../log/service');
 const storeCallback = require('../../utils/storeCallback');
+const { envInt } = require('../../config/env');
+
+const CRON_ORIGINATE_TIMEOUT_MS = envInt('CRON_ORIGINATE_TIMEOUT_MS', 60000, { min: 1000 });
 
 const BACKEND_CALLBACK_BASE = process.env.BACKEND_PUBLIC_URL || `http://127.0.0.1:${process.env.PORT || 5000}`;
 
@@ -84,13 +87,15 @@ class CronQueuedService {
         }
       };
 
-      console.log(`[QueuedCron] Originating call for Order #${item.order_id} (${item.customer_phone}, Flow #${payload.flow_id}, hasToken=${Boolean(item.dialyra_token)})`);
-      const dispatchPromise = cronQueuedRepo.originateCall(payload, 60000, item.dialyra_token || null)
+      void logService.log('info', `[QueuedCron] Originating call for Order #${item.order_id}`, {
+        business_id: item.business_id,
+        context: { queue_id: item.queue_id, order_id: item.order_id, phone: item.customer_phone, flow_id: payload.flow_id, has_token: Boolean(item.dialyra_token) }
+      });
+      const dispatchPromise = cronQueuedRepo.originateCall(payload, CRON_ORIGINATE_TIMEOUT_MS, item.dialyra_token || null)
         .then(async (ack) => {
           const callId = ack.call_session_id || ack.call_id || fallbackSessionId;
           await cronQueuedRepo.saveEngagedCallId(item.queue_id, item.order_id, callId);
           const okMsg = `[QueuedCron] Dispatched first call for Order #${item.order_id} (${item.external_order_id}) -> Call ID #${callId}.`;
-          console.log(okMsg);
           await logService.logSuccess(
             okMsg,
             {
@@ -98,7 +103,7 @@ class CronQueuedService {
               context: { queue_id: item.queue_id, order_id: item.order_id, call_id: callId }
             }
           );
-          storeCallback.dispatch(item.business_id, {
+          await storeCallback.dispatch(item.business_id, {
             event: 'dialyra.call_engaged',
             order_id: extOrderId,
             dialyra_order_id: item.order_id,
@@ -119,7 +124,7 @@ class CronQueuedService {
               context: { queue_id: item.queue_id, order_id: item.order_id, status: err.status, error: err.message, data: err.data }
             }
           );
-          storeCallback.dispatch(item.business_id, {
+          await storeCallback.dispatch(item.business_id, {
             event: 'dialyra.call_origination_failed',
             order_id: extOrderId,
             dialyra_order_id: item.order_id,

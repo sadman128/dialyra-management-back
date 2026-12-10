@@ -8,6 +8,10 @@
 
 const db = require('../../config/database');
 const engineClient = require('../../utils/engineClient');
+const { envInt } = require('../../config/env');
+
+const ENGAGED_CLAIM_LEASE_MINUTES = envInt('ENGAGED_CLAIM_LEASE_MINUTES', 60, { min: 1 });
+const ENGAGED_ENGINE_TIMEOUT_MS = envInt('ENGAGED_ENGINE_TIMEOUT_MS', 15000, { min: 1000 });
 
 class CronEngagedRepository {
   /**
@@ -56,12 +60,12 @@ class CronEngagedRepository {
       UPDATE \`call_queue\`
       SET \`status\` = 'retry',
           \`db_time\` = NULL,
-          \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL 60 MINUTE),
+          \`next_attempt_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
           \`updated_at\` = NOW()
       WHERE \`id\` = ?
         AND \`status\` = 'engaged'
         AND TIMESTAMPDIFF(SECOND, COALESCE(\`db_time\`, \`updated_at\`), NOW()) >= ?
-    `, [queueId, timeoutSeconds]);
+    `, [ENGAGED_CLAIM_LEASE_MINUTES, queueId, timeoutSeconds]);
 
     return (res.affectedRows || 0) > 0;
   }
@@ -106,14 +110,20 @@ class CronEngagedRepository {
           `, [newAttempt, delay, orderId]);
         } else {
           await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueId]);
+          const [bsRows] = await conn.query(
+            'SELECT `callback_url` FROM `business_settings` WHERE `id` = ? LIMIT 1',
+            [queueRows[0]?.business_id || businessId]
+          );
+          const syncedExternalStatus = bsRows[0]?.callback_url ? 'dialyra-failed' : null;
           await conn.query(`
             UPDATE \`orders\`
             SET \`call_status\` = 'failed',
+                \`external_order_status\` = COALESCE(?, \`external_order_status\`),
                 \`retry_count\` = ?,
                 \`next_retry_at\` = NULL,
                 \`updated_at\` = NOW()
             WHERE \`id\` = ? AND \`call_status\` NOT IN ('confirmed', 'cancelled', 'transferred', 'dnc')
-          `, [newAttempt, orderId]);
+          `, [syncedExternalStatus, newAttempt, orderId]);
         }
       }
 
@@ -151,11 +161,11 @@ class CronEngagedRepository {
   }
 
   async fetchEngineCallHistory(callId, jwtToken = null) {
-    return engineClient.fetchCallHistoryBySession(callId, 15000, jwtToken);
+    return engineClient.fetchCallHistoryBySession(callId, ENGAGED_ENGINE_TIMEOUT_MS, jwtToken);
   }
 
   async hangupEngineCall(callId, accessToken = null) {
-    return engineClient.hangupCall(callId, 15000, accessToken);
+    return engineClient.hangupCall(callId, ENGAGED_ENGINE_TIMEOUT_MS, accessToken);
   }
 }
 

@@ -106,7 +106,7 @@ describe('Phase 1.6: Isolated Service Logic Unit Tests (Mocked Repos & Engine)',
     }));
     assert.equal((await flowService.resolveDtmfIntent(12, '9')).outcome, 'confirmed');
     assert.equal((await flowService.resolveDtmfIntent(12, '0')).outcome, 'cancelled');
-    assert.equal((await flowService.resolveDtmfIntent(12, '7')).outcome, 'unrecognized_7');
+    assert.equal((await flowService.resolveDtmfIntent(12, '7')).outcome, 'invalid_input');
     assert.equal((await flowService.resolveDtmfIntent(101, '')).outcome, 'no_input');
 
     // Explicit dtmf_map override

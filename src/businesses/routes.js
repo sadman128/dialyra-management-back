@@ -34,7 +34,8 @@ async function requireUserAuth(req, res, next) {
     req.user = user;
     next();
   } catch (err) {
-    return res.status(err.status || 401).json({
+    const status = (err.status === 422 || !err.status) ? 401 : err.status;
+    return res.status(status).json({
       success: false,
       error: 'AUTHENTICATION_FAILED',
       message: err.message

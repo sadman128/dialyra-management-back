@@ -9,8 +9,9 @@
 
 const cronConcurrencyRepo = require('./repository');
 const logService = require('../../log/service');
+const { envInt } = require('../../config/env');
 
-const FAILURE_WAIT_MS = 60 * 1000;
+const FAILURE_WAIT_MS = envInt('CONCURRENCY_FAILURE_WAIT_MS', 60 * 1000, { min: 0 });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class CronConcurrencyService {

@@ -16,6 +16,8 @@ const logService = require('../log/service');
 const { sanitizeId } = require('../utils/validation');
 
 const execFileAsync = promisify(execFile);
+const { envInt } = require('../config/env');
+const FFMPEG_TIMEOUT_MS = envInt('FFMPEG_TIMEOUT_MS', 60000, { min: 1000 });
 
 const ALLOWED_AUDIO_EXTS = new Set(['.wav', '.mp3']);
 const ALLOWED_AUDIO_MIMES = new Set([
@@ -86,7 +88,7 @@ async function convertToRecommendedWav(inputBuffer, inputExt, trimStart = null, 
 
   try {
     await fs.writeFile(inPath, inputBuffer);
-    await execFileAsync('ffmpeg', args, { timeout: 60000 });
+    await execFileAsync('ffmpeg', args, { timeout: FFMPEG_TIMEOUT_MS });
     return await fs.readFile(outPath);
   } catch (err) {
     const error = new Error(`Audio conversion failed (ffmpeg): ${err.message}`);
