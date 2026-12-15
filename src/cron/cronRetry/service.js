@@ -57,7 +57,7 @@ class CronRetryService {
         call_session_id: fallbackSessionId,
         order_id: extOrderId,
         external_order_id: extOrderId,
-        flow_id: item.flow_id || item.default_flow_id || 101,
+        flow_id: item.resolved_flow_id || item.flow_id || item.default_flow_id || 101,
         phone: item.customer_phone,
         to: item.customer_phone,
         callback_url: `${BACKEND_CALLBACK_BASE}/api/v1/dialyra-callback`,

@@ -25,6 +25,7 @@ class CronRetryRepository {
         cq.attempt_count,
         cq.next_attempt_at,
         o.external_order_id,
+        o.resolved_flow_id,
         o.customer_name,
         o.delivery_address,
         o.order_total,
