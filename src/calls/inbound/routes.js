@@ -35,10 +35,58 @@ const duplicateChecker = require('./duplicateChecker');
 async function handleInboundWebhook(req, res) {
   const { business_code, platform_tag } = req.params;
   req.platform_tag = platform_tag || null;
-  const topic = req.headers['x-wc-webhook-topic'] || req.headers['x-shopify-topic'] || req.headers['x-webhook-topic'] || req.body?.event || req.body?.topic || 'unknown';
 
   // ---------------------------------------------------------------------------
-  // 🔒 STEP 1: STRICT SECURITY GATE - Validate Business Secret Code in Database
+  // STEP 0: Pure-CPU Parse & Payload Hash Shortcut (0 DB queries on duplicate storms)
+  // ---------------------------------------------------------------------------
+  let detErrCached = null;
+  let parseResult = null;
+  let system = null;
+  let version = null;
+  let preOrderKey = null;
+  let prePayloadHash = null;
+
+  try {
+    const detection = detector.detect(req);
+    system = detection.system;
+    version = detection.version;
+    const moduleInstance = resolver.resolve(system, version);
+    parseResult = moduleInstance.parseRequest(req.body, req.headers);
+
+    if (parseResult && parseResult.success && !parseResult.isPing) {
+      const preEntity = parseResult.entity || 'order';
+      const preAction = parseResult.action || 'create';
+      const preDto = parseResult.data;
+      const preExtId = preEntity === 'product' ? preDto?.external_product_id : preDto?.external_order_id;
+      if (preExtId) {
+        preOrderKey = duplicateChecker.buildOrderKey(business_code, preEntity, preExtId);
+        prePayloadHash = duplicateChecker.computePayloadHash({
+          businessCode: business_code,
+          entity: preEntity,
+          action: preAction,
+          dto: preDto
+        });
+        if (
+          !duplicateChecker.isOrderBusy(preOrderKey) &&
+          duplicateChecker.isUnchangedDuplicate(preOrderKey, prePayloadHash)
+        ) {
+          return res.status(200).json({
+            code: `${preEntity}_${preAction === 'delete' ? 'deleted' : preAction === 'restore' ? 'restored' : preAction === 'update' ? 'updated' : 'received'}`,
+            status: 'unchanged_duplicate',
+            entity: preEntity,
+            action: preAction,
+            id: String(preExtId),
+            note: 'Identical payload already processed within TTL.'
+          });
+        }
+      }
+    }
+  } catch (detErr) {
+    detErrCached = detErr;
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP 1: STRICT SECURITY GATE - Validate Business Secret Code in Database
   // ---------------------------------------------------------------------------
   let business;
   try {
@@ -87,39 +135,26 @@ async function handleInboundWebhook(req, res) {
   }
 
   // ---------------------------------------------------------------------------
-  // STEP 2: Determinator Platform & Version Detection
+  // STEP 2: Surface Deferred Determinator Errors (now that business.domain is known)
   // ---------------------------------------------------------------------------
-  let system;
-  let version;
-  let moduleInstance;
-
-  try {
-    const detection = detector.detect(req);
-    system = detection.system;
-    version = detection.version;
-
-    // STEP 3: Determinator Resolve Adapter Module
-    moduleInstance = resolver.resolve(system, version);
-
-  } catch (detErr) {
-    const statusCode = detErr.statusCode || 400;
-    await logService.logError(`Determinator rejected request for store '${business.domain}': ${detErr.message}`, {
+  if (detErrCached) {
+    const statusCode = detErrCached.statusCode || 400;
+    await logService.logError(`Determinator rejected request for store '${business.domain}': ${detErrCached.message}`, {
       business_id: business.business_id,
-      context: { error_code: detErr.code, message: detErr.message, platform_tag }
+      context: { error_code: detErrCached.code, message: detErrCached.message, platform_tag }
     });
 
     return res.status(statusCode).json({
       success: false,
-      error: detErr.code || 'DETERMINATOR_ERROR',
-      message: detErr.message
+      error: detErrCached.code || 'DETERMINATOR_ERROR',
+      message: detErrCached.message
     });
   }
 
   // ---------------------------------------------------------------------------
-  // STEP 4: Adapter Module: Translate as Much Vendor Information as Possible
+  // STEP 3: Handle Parsed Webhook & Enqueue Serialized Per-Order Task
   // ---------------------------------------------------------------------------
   try {
-    const parseResult = moduleInstance.parseRequest(req.body, req.headers);
 
     // Scenario A: Webhook Handshake Ping
     if (parseResult.isPing) {
@@ -187,20 +222,13 @@ async function handleInboundWebhook(req, res) {
       }
     }
 
-    // Universal In-Flight Deduplication for ALL order & product actions
-    const inFlightKey = `${business.business_id}:${entity}:${action}:${externalId}`;
-    if (duplicateChecker.isInFlight(inFlightKey)) {
-      return res.status(200).json({
-        code: `${entity}_received`,
-        status: 'already_processing',
-        entity,
-        action,
-        id: String(externalId),
-        note: `${entity} ${action} is currently being processed.`
-      });
-    }
-
-    duplicateChecker.markInFlight(inFlightKey);
+    const orderKey = preOrderKey || duplicateChecker.buildOrderKey(business_code, entity, externalId);
+    const payloadHash = prePayloadHash || duplicateChecker.computePayloadHash({
+      businessCode: business_code,
+      entity,
+      action,
+      dto
+    });
 
     // Acknowledge 200 immediately so webhook caller does not wait or retry
     res.status(200).json({
@@ -212,82 +240,79 @@ async function handleInboundWebhook(req, res) {
       message: `${entity} ${action} accepted for processing.`
     });
 
-    // Process asynchronously in background
-    setImmediate(async () => {
-      try {
-        if (entity === 'product') {
+    // Serialize tasks per (business_code, entity, externalId) to avoid create/update races
+    setImmediate(() => {
+      duplicateChecker.enqueueOrderTask(orderKey, async () => {
+        try {
+          if (duplicateChecker.isUnchangedDuplicate(orderKey, payloadHash)) {
+            return;
+          }
+
+          if (entity === 'product') {
+            if (action === 'delete') {
+              await productService.setProductActiveFromWebhook(business.business_id, dto.external_product_id, false);
+            } else if (action === 'restore') {
+              await productService.setProductActiveFromWebhook(business.business_id, dto.external_product_id, true);
+            } else {
+              await productService.upsertProductFromWebhook(business.business_id, dto);
+            }
+            duplicateChecker.recordPayloadHash(orderKey, payloadHash);
+            return;
+          }
+
           if (action === 'delete') {
-            await productService.setProductActiveFromWebhook(business.business_id, dto.external_product_id, false);
-          } else if (action === 'restore') {
-            await productService.setProductActiveFromWebhook(business.business_id, dto.external_product_id, true);
+            await orderService.deleteOrderFromWebhook(business.business_id, dto.external_order_id);
+            duplicateChecker.recordPayloadHash(orderKey, payloadHash);
+            return;
+          }
+
+          if (action === 'restore') {
+            await orderService.restoreOrderFromWebhook({
+              business,
+              externalOrderId: dto.external_order_id,
+              normalizedPhone: dto.customer_phone ? normalizePhone(dto.customer_phone, business.default_country_code || '+880') : null
+            });
+            duplicateChecker.recordPayloadHash(orderKey, payloadHash);
+            return;
+          }
+
+          const normalizedPhone = normalizePhone(dto.customer_phone, business.default_country_code || '+880');
+          const productCheck = await productService.validateAndResolveProducts(business.business_id, dto.items);
+          if (!productCheck.isValid) return;
+
+          const flowDecision = await flowService.determineFlowForOrder({
+            businessId: business.business_id,
+            resolvedItems: productCheck.resolvedItems,
+            defaultFlowId: business.default_flow_id
+          });
+          const resolvedFlowId = flowDecision.flowId;
+
+          if (action === 'update') {
+            await orderService.updateOrderFromWebhook({
+              business,
+              dto,
+              resolvedItems: productCheck.resolvedItems,
+              normalizedPhone,
+              resolvedFlowId
+            });
           } else {
-            await productService.upsertProductFromWebhook(business.business_id, dto);
+            await orderService.createOrder({
+              business,
+              dto,
+              resolvedItems: productCheck.resolvedItems,
+              normalizedPhone,
+              resolvedFlowId
+            });
           }
-          return;
+
+          duplicateChecker.recordPayloadHash(orderKey, payloadHash);
+        } catch (asyncErr) {
+          await logService.logError(`Async webhook processing failed for ${entity}:${action} #${externalId}: ${asyncErr.message}`, {
+            business_id: business.business_id,
+            context: { entity, action, external_id: String(externalId), error: asyncErr.message }
+          }).catch(() => {});
         }
-
-        if (action === 'delete') {
-          await orderService.deleteOrderFromWebhook(business.business_id, dto.external_order_id);
-          return;
-        }
-
-        if (action === 'restore') {
-          await orderService.restoreOrderFromWebhook({
-            business,
-            externalOrderId: dto.external_order_id,
-            normalizedPhone: dto.customer_phone ? normalizePhone(dto.customer_phone, business.default_country_code || '+880') : null
-          });
-          return;
-        }
-
-        const normalizedPhone = normalizePhone(dto.customer_phone, business.default_country_code || '+880');
-        const productCheck = await productService.validateAndResolveProducts(business.business_id, dto.items);
-        if (!productCheck.isValid) return;
-
-        const flowDecision = await flowService.determineFlowForOrder({
-          businessId: business.business_id,
-          resolvedItems: productCheck.resolvedItems,
-          defaultFlowId: business.default_flow_id
-        });
-        const resolvedFlowId = flowDecision.flowId;
-
-        if (action === 'update') {
-          await orderService.updateOrderFromWebhook({
-            business,
-            dto,
-            resolvedItems: productCheck.resolvedItems,
-            normalizedPhone,
-            resolvedFlowId
-          });
-        } else {
-          const phoneDup = duplicateChecker.checkRecentPhoneOrder(business.business_id, normalizedPhone);
-          const effectiveBusiness = phoneDup.duplicate
-            ? { ...business, call_enabled: 0 }
-            : business;
-          if (phoneDup.duplicate) {
-            const msg = `[INBOUND] Duplicate phone ${normalizedPhone} within 1m TTL for Order #${externalId} (Business #${business.business_id}). Saved as no_auto_call.`;
-            console.warn(msg);
-            await logService.logCaution(msg, {
-              business_id: business.business_id,
-              context: { external_order_id: String(externalId), phone: normalizedPhone, retry_after_ms: phoneDup.retryAfterMs }
-            }).catch(() => {});
-          }
-          await orderService.createOrder({
-            business: effectiveBusiness,
-            dto,
-            resolvedItems: productCheck.resolvedItems,
-            normalizedPhone,
-            resolvedFlowId
-          });
-        }
-      } catch (asyncErr) {
-        await logService.logError(`Async webhook processing failed for ${entity}:${action} #${externalId}: ${asyncErr.message}`, {
-          business_id: business.business_id,
-          context: { entity, action, external_id: String(externalId), error: asyncErr.message }
-        }).catch(() => {});
-      } finally {
-        duplicateChecker.clearInFlight(inFlightKey);
-      }
+      });
     });
     return;
 

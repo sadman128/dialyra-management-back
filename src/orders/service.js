@@ -11,6 +11,7 @@ const logService = require('../log/service');
 const db = require('../config/database');
 const engineClient = require('../utils/engineClient');
 const storeCallback = require('../utils/storeCallback');
+const duplicateChecker = require('../calls/inbound/duplicateChecker');
 
 class OrderService {
   /**
@@ -99,42 +100,83 @@ class OrderService {
     const externalOrderStatus = dto.external_order_status || dto.order?.status || null;
     const statusAction = this._resolveExternalStatusAction(business, externalOrderStatus);
 
-    let autoCallOn = (business.call_enabled === 1 || business.call_enabled === true) && !isDnc;
-    let callStatus;
-    if (isDnc) {
-      callStatus = 'dnc';
-      autoCallOn = false;
-    } else if (statusAction === 'dont_call') {
-      callStatus = 'call_suppressed';
-      autoCallOn = false;
-    } else if (statusAction === 'do_call') {
-      callStatus = 'queued';
-      autoCallOn = true;
-    } else {
-      callStatus = autoCallOn ? 'queued' : 'no_auto_call';
-    }
-    const callDelayMins = Math.max(0, parseInt(business.call_delay_mins, 10) || 0);
+    const wantsAutoCall = !isDnc && statusAction !== 'dont_call' && (
+      statusAction === 'do_call' || business.call_enabled === 1 || business.call_enabled === true
+    );
 
-    // Prepare Order Record Data
-    const orderRecord = {
-      business_id: businessId,
-      external_order_id: externalOrderId,
-      external_order_status: externalOrderStatus,
-      customer_name: dto.customer_name,
-      customer_phone: normalizedPhone,
-      delivery_address: dto.delivery_address || null,
-      order_total: dto.order_total || '0.00',
-      call_status: callStatus,
-      resolved_flow_id: resolvedFlowId,
-      order_data: dto,
-      enqueueCall: autoCallOn,
-      callDelayMins,
-      callback_status: isDnc ? 'not_required' : 'pending'
+    const runCreate = async () => {
+      let autoCallOn = wantsAutoCall;
+      let callStatus;
+      let suppressedByActivePhone = null;
+
+      if (isDnc) {
+        callStatus = 'dnc';
+        autoCallOn = false;
+      } else if (statusAction === 'dont_call') {
+        callStatus = 'call_suppressed';
+        autoCallOn = false;
+      } else if (wantsAutoCall) {
+        suppressedByActivePhone = await orderRepository.findActiveCallOrderByPhone(
+          businessId,
+          normalizedPhone,
+          externalOrderId
+        );
+        if (suppressedByActivePhone) {
+          callStatus = 'no_auto_call';
+          autoCallOn = false;
+        } else {
+          callStatus = 'queued';
+          autoCallOn = true;
+        }
+      } else {
+        callStatus = 'no_auto_call';
+        autoCallOn = false;
+      }
+      const callDelayMins = Math.max(0, parseInt(business.call_delay_mins, 10) || 0);
+
+      // Prepare Order Record Data
+      const orderRecord = {
+        business_id: businessId,
+        external_order_id: externalOrderId,
+        external_order_status: externalOrderStatus,
+        customer_name: dto.customer_name,
+        customer_phone: normalizedPhone,
+        delivery_address: dto.delivery_address || null,
+        order_total: dto.order_total || '0.00',
+        call_status: callStatus,
+        resolved_flow_id: resolvedFlowId,
+        order_data: dto,
+        enqueueCall: autoCallOn,
+        callDelayMins,
+        callback_status: isDnc ? 'not_required' : 'pending'
+      };
+
+      // 3. Atomically Insert Order, Items, and Call Queue
+      const orderId = await orderRepository.createOrderWithItems(orderRecord, resolvedItems);
+
+      if (suppressedByActivePhone) {
+        await logService.logCaution(
+          `[INBOUND] Duplicate active call on ${normalizedPhone} (Order #${suppressedByActivePhone.external_order_id} is '${suppressedByActivePhone.call_status}'). Saved Order #${externalOrderId} as 'no_auto_call'.`,
+          {
+            business_id: businessId,
+            context: {
+              order_id: orderId,
+              external_order_id: externalOrderId,
+              active_order_id: suppressedByActivePhone.external_order_id,
+              active_call_status: suppressedByActivePhone.call_status,
+              phone: normalizedPhone
+            }
+          }
+        ).catch(() => {});
+      }
+
+      return { orderId, autoCallOn, callStatus };
     };
 
-    // 3. Atomically Insert Order, Items, and Call Queue
     try {
-      const orderId = await orderRepository.createOrderWithItems(orderRecord, resolvedItems);
+      const { orderId, autoCallOn, callStatus } = wantsAutoCall
+        ? await duplicateChecker.runSerializedPhone(business.business_code || businessId, normalizedPhone, runCreate)
+        : await runCreate();
 
       // 4. Log Success
       await logService.logSuccess(
@@ -480,12 +522,19 @@ class OrderService {
       statusAction === 'do_call' &&
       !terminalOrActive.has(existing.call_status)
     ) {
-      const existingQueue = await orderRepository.getQueueEntryByOrderId(existing.id);
-      if (!existingQueue) {
-        await orderRepository.requeueOrderCall(businessId, existing.id, { mode: 'retry' });
-        finalCallStatus = 'queued';
-        updateMessage = `Call queued: external status '${externalOrderStatus}' is mapped to do_call.`;
-      }
+      await duplicateChecker.runSerializedPhone(business.business_code || businessId, normalizedPhone, async () => {
+        const existingQueue = await orderRepository.getQueueEntryByOrderId(existing.id);
+        if (!existingQueue) {
+          const activeOrder = await orderRepository.findActiveCallOrderByPhone(businessId, normalizedPhone, externalOrderId);
+          if (activeOrder) {
+            updateMessage = `Do-call skipped: phone already has active call on Order #${activeOrder.external_order_id}.`;
+          } else {
+            await orderRepository.requeueOrderCall(businessId, existing.id, { mode: 'retry' });
+            finalCallStatus = 'queued';
+            updateMessage = `Call queued: external status '${externalOrderStatus}' is mapped to do_call.`;
+          }
+        }
+      });
     }
 
     await logService.logSuccess(

@@ -13,6 +13,31 @@ const PAGINATION_MAX_LIMIT = envInt('PAGINATION_MAX_LIMIT', 100, { min: 1 });
 
 class OrderRepository {
   /**
+   * Check whether a customer phone already has an active/queued call in `orders`.
+   * Excludes `excludeExternalOrderId` so updates to the same order never self-suppress.
+   */
+  async findActiveCallOrderByPhone(businessId, normalizedPhone, excludeExternalOrderId = null) {
+    if (!businessId || !normalizedPhone) return null;
+    const params = [businessId, normalizedPhone];
+    let excludeSql = '';
+    if (excludeExternalOrderId !== null && excludeExternalOrderId !== undefined) {
+      excludeSql = ' AND `external_order_id` <> ?';
+      params.push(String(excludeExternalOrderId));
+    }
+    const [rows] = await db.query(
+      `SELECT id, external_order_id, call_status
+       FROM \`orders\`
+       WHERE \`business_id\` = ?
+         AND \`customer_phone\` = ?${excludeSql}
+         AND \`call_status\` IN ('queued', 'calling', 'retry_scheduled', 'engaged')
+       ORDER BY \`id\` DESC
+       LIMIT 1`,
+      params
+    );
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
    * Find an existing order by business ID and external order ID.
    * 
    * @param {number} businessId 

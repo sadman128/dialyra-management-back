@@ -7,10 +7,12 @@
 
 const flowRepository = require('./repository');
 const logService = require('../log/service');
+const { envInt } = require('../config/env');
 
 // In-memory flow cache with TTL to avoid redundant HTTP hops on callback resolution
 const flowCache = new Map();
-const FLOW_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const FLOW_CACHE_TTL_MS = envInt('FLOW_CACHE_TTL_MS', 5 * 60 * 1000, { min: 1000 }); // 5 minutes
+const FLOW_FALLBACK_CACHE_TTL_MS = envInt('FLOW_FALLBACK_CACHE_TTL_MS', 60 * 1000, { min: 1000 }); // 1 minute
 
 // In-memory fallback stores for local offline development
 const devNodes = new Map(); // flowId -> Map(nodeId -> node)
@@ -177,7 +179,7 @@ class FlowService {
       cancelKey: fid === 12 ? '0' : '2',
       status: 'active'
     };
-    flowCache.set(cacheKey, { data: fallback, expiresAt: Date.now() + 60000 });
+    flowCache.set(cacheKey, { data: fallback, expiresAt: Date.now() + FLOW_FALLBACK_CACHE_TTL_MS });
     return fallback;
   }
 
