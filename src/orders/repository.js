@@ -385,6 +385,7 @@ class OrderRepository {
         INSERT INTO \`call_queue\` (\`business_id\`, \`order_id\`, \`customer_phone\`, \`flow_id\`, \`call_id\`, \`db_time\`, \`status\`, \`attempt_count\`, \`next_attempt_at\`)
         VALUES (?, ?, ?, ?, NULL, NULL, 'queued', ?, NOW())
         ON DUPLICATE KEY UPDATE 
+          \`flow_id\` = VALUES(\`flow_id\`),
           \`status\` = 'queued',
           \`call_id\` = NULL,
           \`db_time\` = NULL,

@@ -748,15 +748,27 @@ class FlowService {
     }
 
     if (uniqueReplaceIds.length > 0) {
-      setImmediate(async () => {
-        for (const oldId of uniqueReplaceIds) {
-          if (localBusinessId && newFlowId) {
-            await flowRepository.migrateFlowReferences(localBusinessId, oldId, newFlowId).catch(() => {});
+      for (const oldId of uniqueReplaceIds) {
+        if (localBusinessId && newFlowId) {
+          try {
+            await flowRepository.migrateFlowReferences(localBusinessId, oldId, newFlowId);
+          } catch (migErr) {
+            await logService.logCaution(`Failed migrating flow references ${oldId} -> ${newFlowId}: ${migErr.message}`, {
+              business_id: localBusinessId,
+              context: { old_flow_id: oldId, new_flow_id: newFlowId, error: migErr.message }
+            }).catch(() => {});
           }
-          this._clearFlowCache(oldId);
-          await flowRepository.deleteFlowFromMainEngine(oldId, token).catch(() => {});
         }
-      });
+        this._clearFlowCache(oldId);
+        try {
+          await flowRepository.deleteFlowFromMainEngine(oldId, token);
+        } catch (delErr) {
+          await logService.logCaution(`Failed deleting replaced flow #${oldId} from Main Engine: ${delErr.message}`, {
+            business_id: localBusinessId,
+            context: { old_flow_id: oldId, new_flow_id: newFlowId, error: delErr.message }
+          }).catch(() => {});
+        }
+      }
     }
 
     await logService.logSuccess(
