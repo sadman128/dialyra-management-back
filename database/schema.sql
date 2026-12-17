@@ -186,7 +186,7 @@ CREATE TABLE `orders` (
   `customer_phone` varchar(32) NOT NULL,
   `delivery_address` text DEFAULT NULL,
   `order_total` decimal(12,2) NOT NULL DEFAULT 0.00,
-  `call_status` enum('pending','no_auto_call','queued','calling','retry_scheduled','confirmed','cancelled','transferred','failed','dnc','call_suppressed','deleted') NOT NULL DEFAULT 'pending',
+  `call_status` enum('pending','no_auto_call','queued','calling','retry_scheduled','confirmed','cancelled','transferred','no_answer','hangup','failed','dnc','call_suppressed','deleted') NOT NULL DEFAULT 'pending',
   `retry_count` tinyint(3) unsigned NOT NULL DEFAULT 0,
   `next_retry_at` datetime DEFAULT NULL,
   `resolved_flow_id` bigint(20) unsigned NOT NULL,

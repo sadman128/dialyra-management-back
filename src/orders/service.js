@@ -801,14 +801,19 @@ class OrderService {
         shouldRetry = true;
       } else {
         shouldRetry = false;
-        orderCallStatus = 'failed';
+        if (customerResponse === 'hangup') {
+          orderCallStatus = 'hangup';
+        } else if (['no_answer', 'no_input', 'unrecognized'].includes(customerResponse)) {
+          orderCallStatus = 'no_answer';
+        } else {
+          orderCallStatus = 'failed';
+        }
       }
     }
 
-    // 2. Sync external_order_status when merchant callback will update store status
+    // 2. Sync external_order_status ONLY when confirmed or cancelled
     const externalStatusMap = {
       confirmed: 'dialyra-confirm',
-      failed: 'dialyra-failed',
       cancelled: 'dialyra-cancelled'
     };
     const syncedExternalStatus = settings.callback_url ? (externalStatusMap[orderCallStatus] || null) : null;

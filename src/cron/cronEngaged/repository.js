@@ -110,20 +110,14 @@ class CronEngagedRepository {
           `, [newAttempt, delay, orderId]);
         } else {
           await conn.query('DELETE FROM `call_queue` WHERE `id` = ?', [queueId]);
-          const [bsRows] = await conn.query(
-            'SELECT `callback_url` FROM `business_settings` WHERE `id` = ? LIMIT 1',
-            [queueRows[0]?.business_id || businessId]
-          );
-          const syncedExternalStatus = bsRows[0]?.callback_url ? 'dialyra-failed' : null;
           await conn.query(`
             UPDATE \`orders\`
             SET \`call_status\` = 'failed',
-                \`external_order_status\` = COALESCE(?, \`external_order_status\`),
                 \`retry_count\` = ?,
                 \`next_retry_at\` = NULL,
                 \`updated_at\` = NOW()
             WHERE \`id\` = ? AND \`call_status\` NOT IN ('confirmed', 'cancelled', 'transferred', 'dnc')
-          `, [syncedExternalStatus, newAttempt, orderId]);
+          `, [newAttempt, orderId]);
         }
       }
 
