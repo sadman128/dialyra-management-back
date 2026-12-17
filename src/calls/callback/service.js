@@ -196,17 +196,12 @@ class CallbackService {
       // 5. Calculate Attempt Number
       const currentAttempts = (order.retry_count || 0) + 1;
 
-      // 6. Outcome Mapping (Dual-Path Resolution)
-      // Path A: Check if Main Engine provided an explicit semantic status or order action
-      const NON_OUTCOME_STATUSES = [
-        'initiated', 'in_progress', 'completed', 'active', 'ringing',
-        'calling', 'answered', 'answer', 'ended', 'finished', 'dialing', 'queued'
-      ];
+      // 6. Outcome Mapping (Main Engine v2: call_status + status + DTMF sequence)
       const explicitResponse = (
         data.order_action ||
         data.customer_response ||
         data.outcome ||
-        (data.status && !NON_OUTCOME_STATUSES.includes(String(data.status).toLowerCase().trim()) ? data.status : null)
+        null
       );
 
       let callStatus = 'completed';
@@ -214,6 +209,8 @@ class CallbackService {
       let orderCallStatus = 'confirmed';
       let isTerminal = false;
 
+      const rawCallStatus = String(data?.call_status || '').toLowerCase().trim();
+      const rawStatus = String(data?.status || '').toLowerCase().trim();
       const dtmfSequence = this.extractDtmfSequence(data);
       const dtmf = dtmfSequence.length > 0
         ? dtmfSequence.join(',').slice(0, 32)
@@ -230,7 +227,8 @@ class CallbackService {
       const wasAnswered = Boolean(
         data?.answered_at ||
         data?.call_answered_at ||
-        ['answer', 'answered'].includes(String(data?.call_status || data?.status || '').toLowerCase().trim()) ||
+        ['answer', 'answered'].includes(rawCallStatus) ||
+        ['answer', 'answered'].includes(rawStatus) ||
         dtmfSequence.length > 0
       );
 
@@ -252,12 +250,8 @@ class CallbackService {
           customerResponse = 'transferred';
           orderCallStatus = 'transferred';
           isTerminal = true;
-        } else if (norm === 'hangup' || norm === 'no_input') {
+        } else if (norm === 'hangup' || norm === 'no_input' || norm === 'no_answer') {
           callStatus = 'no_answer';
-          customerResponse = norm;
-          orderCallStatus = 'retry_scheduled';
-        } else if (norm === 'no_answer' || norm === 'timeout') {
-          callStatus = 'failed';
           customerResponse = norm;
           orderCallStatus = 'retry_scheduled';
         } else if (norm === 'busy') {
@@ -269,8 +263,31 @@ class CallbackService {
           customerResponse = norm || 'failed';
           orderCallStatus = 'retry_scheduled';
         }
+      } else if (rawCallStatus === 'no_answer' && !data?.answered_at && dtmfSequence.length === 0 && !hasTransferConnected) {
+        // --- PATH B1: Main Engine call_status === 'no_answer' (inspect `status` for no_answer vs busy vs failed) ---
+        if (rawStatus === 'busy' || cause === 'BUSY') {
+          callStatus = 'busy';
+          customerResponse = 'busy';
+          orderCallStatus = 'retry_scheduled';
+        } else if (rawStatus === 'failed' || rawStatus === 'canceled' || rawStatus === 'cancelled' || hasFlowFailed) {
+          callStatus = 'failed';
+          customerResponse = rawStatus === 'canceled' || rawStatus === 'cancelled' ? rawStatus : 'failed';
+          orderCallStatus = 'retry_scheduled';
+        } else {
+          callStatus = 'no_answer';
+          customerResponse = 'no_answer';
+          orderCallStatus = 'retry_scheduled';
+        }
+      } else if (rawCallStatus === 'busy') {
+        callStatus = 'busy';
+        customerResponse = 'busy';
+        orderCallStatus = 'retry_scheduled';
+      } else if (rawCallStatus === 'failed') {
+        callStatus = 'failed';
+        customerResponse = 'failed';
+        orderCallStatus = 'retry_scheduled';
       } else if (dtmfSequence.length > 0) {
-        // --- PATH B: Ordered DTMF Sequence - Walk Flow Graph Dynamically ---
+        // --- PATH B2: Ordered DTMF Sequence - Walk Flow Graph Dynamically ---
         const flowId = data.flow_id || order.resolved_flow_id || settings.default_flow_id || 101;
         const resolution = await flowService.resolveDtmfSequence(flowId, dtmfSequence, {
           timeline: data.timeline || null,
@@ -307,9 +324,13 @@ class CallbackService {
         callStatus = 'busy';
         customerResponse = 'busy';
         orderCallStatus = 'retry_scheduled';
-      } else if (cause === 'NO_ANSWER' || cause === 'TIMEOUT') {
+      } else if (cause === 'NO_ANSWER') {
+        callStatus = 'no_answer';
+        customerResponse = 'no_answer';
+        orderCallStatus = 'retry_scheduled';
+      } else if (cause === 'TIMEOUT') {
         callStatus = 'failed';
-        customerResponse = cause.toLowerCase();
+        customerResponse = 'timeout';
         orderCallStatus = 'retry_scheduled';
       } else if (cause.includes('CONGESTION') || cause.includes('FAILED') || cause.includes('ERROR') || cause.includes('CHANUNAVAIL') || hasFlowFailed) {
         callStatus = 'failed';
