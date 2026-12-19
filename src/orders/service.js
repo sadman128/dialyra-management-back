@@ -398,27 +398,26 @@ class OrderService {
 
     const businessSettingsService = require('../businessSettings/service');
     const settings = await businessSettingsService.getSettings(businessId);
-    if (!settings?.callback_url) {
-      const err = new Error('Store Callback URL is not configured in Settings -> Webhooks.');
-      err.status = 400;
-      throw err;
-    }
 
-    const orderStatusUrl = String(settings.callback_url).replace(/\/order-callback(\?.*)?$/i, '/order-status$1');
-    const targetUrl = orderStatusUrl === settings.callback_url
-      ? `${settings.callback_url.replace(/\/+$/, '')}/order-status`
-      : orderStatusUrl;
+    // Callback URL and /order-status endpoint are optional: try if configured, never raise an error if missing or unreachable
+    if (settings?.callback_url) {
+      const orderStatusUrl = String(settings.callback_url).replace(/\/order-callback(\?.*)?$/i, '/order-status$1');
+      const targetUrl = orderStatusUrl === settings.callback_url
+        ? `${settings.callback_url.replace(/\/+$/, '')}/order-status`
+        : orderStatusUrl;
 
-    const res = await storeCallback.dispatchToUrl(targetUrl, settings.callback_secret, {
-      order_id: order.external_order_id || String(order.id),
-      status: cleanStatus,
-      note: 'Status updated from Dialyra Management.'
-    });
+      const res = await storeCallback.dispatchToUrl(targetUrl, settings.callback_secret, {
+        order_id: order.external_order_id || String(order.id),
+        status: cleanStatus,
+        note: 'Status updated from Dialyra Management.'
+      }).catch((err) => ({ ok: false, error: err.message }));
 
-    if (!res.ok) {
-      const err = new Error(`Failed to update store order status (${res.error || `HTTP ${res.statusCode}`}).`);
-      err.status = 502;
-      throw err;
+      if (!res?.ok) {
+        await logService.logCaution(
+          `Optional /order-status sync skipped/failed for Order #${orderId} (${res?.error || `HTTP ${res?.statusCode}`}). Local status updated.`,
+          { business_id: businessId, context: { order_id: orderId, target_url: targetUrl } }
+        ).catch(() => {});
+      }
     }
 
     await orderRepository.updateExternalOrderStatus(businessId, orderId, cleanStatus);

@@ -201,7 +201,7 @@ async function handleInboundWebhook(req, res) {
     }
 
     // For order create/update, validate canonical order fields synchronously before 200 ACK
-    if (entity === 'order' && action !== 'delete') {
+    if (entity === 'order' && action !== 'delete' && action !== 'restore') {
       const requiredCheck = determinatorValidator.validateCanonicalOrder(dto);
       if (!requiredCheck.isValid) {
         await logService.logError(`Inbound order missing required field for store '${business.domain}': ${requiredCheck.message} (Field: ${requiredCheck.field})`, {

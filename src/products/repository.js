@@ -213,7 +213,7 @@ class ProductRepository {
       FROM \`products\` p
       LEFT JOIN \`product_flow_list\` pfl ON p.id = pfl.product_id
       LEFT JOIN \`business_settings\` bs ON bs.id = p.business_id
-      WHERE p.business_id = ?
+      WHERE p.business_id = ? AND p.is_active = 1
       ORDER BY p.id DESC
     `, [businessId]);
 

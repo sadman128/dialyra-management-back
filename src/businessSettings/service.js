@@ -31,14 +31,11 @@ class BusinessSettingsService {
 
     const appUrl = process.env.APP_URL || 'http://localhost:5000';
     const platform = raw.platform || 'woocommerce';
-    const platformVersion = raw.platform_version || (platform === 'custom' ? null : '11.3.1');
+    const platformVersion = raw.platform_version || (platform === 'custom' ? '1.0.0' : '11.3.1');
 
-    let platformTag = platform;
-    if (platform === 'custom' || !platformVersion) {
-      platformTag = 'custom';
-    } else {
-      platformTag = `${platform}-${String(platformVersion).replace(/\./g, '-')}`;
-    }
+    const platformTag = platformVersion
+      ? `${platform}-${String(platformVersion).replace(/\./g, '-')}`
+      : platform;
     const webhookUrl = `${appUrl}/api/v1/inbound/webhook/${platformTag}/${raw.business_code}`;
 
     const parsedDnc = await settingsRepository.getDncList(businessId);

@@ -71,32 +71,19 @@ class CanonicalOrderValidator {
       };
     }
 
-    // Verify numeric plausibility (ITU-T E.164 standard: 7 to 15 digits)
+    // Verify BD 11-digit mobile number (accepts 11-digit local 01XXXXXXXXX or 13-digit 8801XXXXXXXXX)
     const digits = rawPhone.replace(/\D/g, '');
-    if (digits.length < 7 || digits.length > 15) {
+    const isValid11 = digits.length === 11 || (digits.startsWith('880') && digits.length === 13);
+    if (!isValid11) {
       return {
         isValid: false,
         error: 'INVALID_CUSTOMER_PHONE',
         field: 'customer_phone',
-        message: `Validation failed: '${rawPhone}' is not a plausible phone number (must contain between 7 and 15 digits).`
+        message: `Validation failed: '${rawPhone}' must be an 11-digit phone number (or 13 digits with 880 prefix).`
       };
     }
 
-    // 4. Required: Delivery Address (Physical delivery location)
-    const address = dto.delivery_address !== undefined && dto.delivery_address !== null
-      ? String(dto.delivery_address).trim()
-      : '';
-
-    if (!address || address.length < 3 || /^[\s\.\-_,]+$/.test(address)) {
-      return {
-        isValid: false,
-        error: 'MISSING_DELIVERY_ADDRESS',
-        field: 'delivery_address',
-        message: 'Validation failed: Physical delivery address is required for order fulfillment.'
-      };
-    }
-
-    // 5. Required: Order Line Items (At least 1 item with product identifier & quantity > 0)
+    // 4. Required: Order Line Items (At least 1 item with product identifier)
     if (!Array.isArray(dto.items) || dto.items.length === 0) {
       return {
         isValid: false,
@@ -126,36 +113,18 @@ class CanonicalOrderValidator {
           message: `Validation failed: Line item '${item.product_name || `Item #${i+1}`}' is missing a product identifier.`
         };
       }
+    }
 
-      const qty = Number(item.quantity);
-      if (isNaN(qty) || qty <= 0) {
+    if (dto.order_total !== undefined && dto.order_total !== null && String(dto.order_total).trim() !== '') {
+      const totalNum = Number(dto.order_total);
+      if (isNaN(totalNum) || totalNum < 0) {
         return {
           isValid: false,
-          error: 'INVALID_ITEM_QUANTITY',
-          field: `items[${i}].quantity`,
-          message: `Validation failed: Quantity for product '${item.product_name || prodId}' must be greater than 0.`
+          error: 'INVALID_ORDER_TOTAL',
+          field: 'order_total',
+          message: 'Validation failed: The order total must be a valid non-negative number.'
         };
       }
-    }
-
-    // 6. Required: Final Order Total Given by Vendor
-    if (dto.order_total === undefined || dto.order_total === null || String(dto.order_total).trim() === '') {
-      return {
-        isValid: false,
-        error: 'MISSING_ORDER_TOTAL',
-        field: 'order_total',
-        message: 'Validation failed: The final order total given by vendor is missing.'
-      };
-    }
-
-    const totalNum = Number(dto.order_total);
-    if (isNaN(totalNum) || totalNum < 0) {
-      return {
-        isValid: false,
-        error: 'INVALID_ORDER_TOTAL',
-        field: 'order_total',
-        message: 'Validation failed: The order total must be a valid non-negative number.'
-      };
     }
 
     // All essential fields are present and valid!
