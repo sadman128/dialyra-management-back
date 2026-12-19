@@ -425,6 +425,13 @@ async function handleExternalStatusSync(req, res) {
 // -----------------------------------------------------------------------------
 // Route Mounts
 // -----------------------------------------------------------------------------
+router.get('/modules', (req, res) => {
+  return res.status(200).json({
+    success: true,
+    platforms: resolver.getAvailableModules()
+  });
+});
+
 router.post('/webhook/:platform_tag/:business_code/external-status', handleExternalStatusSync);
 router.post('/webhook/:business_code/external-status', handleExternalStatusSync);
 

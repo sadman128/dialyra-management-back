@@ -154,6 +154,25 @@ class CallHistoryService {
   }
 
   /**
+   * Update an existing call_history record in place (live progress or richer final data).
+   *
+   * @param {number} id
+   * @param {Object} callData
+   * @returns {Promise<Object>}
+   */
+  async updateCall(id, callData) {
+    await callRepository.updateCallRecord(id, callData);
+    return {
+      success: true,
+      id,
+      call_session_id: callData.callSessionId,
+      customer_response: callData.customerResponse,
+      call_status: callData.callStatus,
+      updated: true
+    };
+  }
+
+  /**
    * Record a finalized call session into call_history.
    * Encapsulates call history domain creation.
    * 

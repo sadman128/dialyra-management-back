@@ -934,29 +934,62 @@ class FlowService {
    * @returns {Promise<{ outcome: string, isTerminal: boolean, targetNodeId?: number }>}
    */
   async resolveDtmfSequence(flowId, dtmfSequence = [], opts = {}) {
-    const seq = (Array.isArray(dtmfSequence) ? dtmfSequence : [dtmfSequence])
-      .map((d) => String(d ?? '').trim())
+    const steps = (Array.isArray(dtmfSequence) ? dtmfSequence : [dtmfSequence])
+      .map((entry) => {
+        if (entry && typeof entry === 'object') {
+          const digit = String(entry.digit ?? entry.digits ?? entry.value ?? '').trim();
+          const nodeId = entry.nodeId != null && String(entry.nodeId).trim() !== ''
+            ? String(entry.nodeId).trim()
+            : (entry.node_id != null && String(entry.node_id).trim() !== '' ? String(entry.node_id).trim() : null);
+          return digit ? { digit, nodeId } : null;
+        }
+        const digit = String(entry ?? '').trim();
+        return digit ? { digit, nodeId: null } : null;
+      })
       .filter(Boolean);
+    const seq = steps.map((s) => s.digit);
     const { timeline = null, token = null, businessId = null } = opts || {};
 
     const actions = Array.isArray(timeline?.actions) ? timeline.actions : [];
+    const dtmfEvents = Array.isArray(timeline?.dtmf_events) ? timeline.dtmf_events : [];
+    const playedNodeIds = new Set();
+    for (const a of actions) {
+      if (!a) continue;
+      const t = String(a.event_type || a.payload?.event_type || '').toLowerCase();
+      if (['node.executed', 'node.entered', 'playback_completed', 'dtmf.wait_started'].includes(t) && a.node_id != null) {
+        playedNodeIds.add(String(a.node_id));
+      }
+    }
+    for (const e of dtmfEvents) {
+      if (!e) continue;
+      const t = String(e.event_type || '').toLowerCase();
+      if (t === 'dtmf.wait_started' && e.node_id != null) {
+        playedNodeIds.add(String(e.node_id));
+      }
+    }
+
     const seenTransferKeys = new Set();
     const transferOutcomes = [];
     for (const a of actions) {
       if (!a) continue;
-      const t = a.event_type || a.payload?.event_type;
-      if (t !== 'transfer_connected' && t !== 'transfer_failed' && t !== 'transfer_timeout') {
+      const rawT = String(a.event_type || a.payload?.event_type || '').toLowerCase();
+      const normT = rawT.replace('.', '_');
+      if (!['transfer_connected', 'transfer_completed', 'transfer_failed', 'transfer_timeout'].includes(normT)) {
         continue;
       }
       // Deduplicate runtime + ami shadow copies for the same transfer_session_id
       const txSessionId = a.payload?.transfer_session_id ?? a.payload?.trace_id ?? a.timestamp ?? '';
-      const dedupeKey = `${t}:${txSessionId}`;
+      const dedupeKey = `${normT}:${txSessionId}`;
       if (txSessionId && seenTransferKeys.has(dedupeKey)) continue;
       if (txSessionId) seenTransferKeys.add(dedupeKey);
-      transferOutcomes.push(t);
+      transferOutcomes.push(normT === 'transfer_completed' ? 'transfer_connected' : normT);
     }
     const hasTransferConnected = transferOutcomes.includes('transfer_connected');
-    const hangupAction = [...actions].reverse().find((a) => a && a.event_type === 'hangup_detected');
+    const hangupAction = [...actions].reverse().find((a) => {
+      if (!a) return false;
+      const t = String(a.event_type || a.payload?.event_type || '').toLowerCase();
+      return t === 'hangup_detected' || t === 'hangup';
+    });
     const flowFailedAction = [...actions]
       .reverse()
       .find((a) => a && (a.event_type === 'flow.failed' || a.event_type === 'call.failed'));
@@ -993,7 +1026,8 @@ class FlowService {
       if (hangupAction || flowFailedAction || transferOutcomes.length > 0) {
         return { outcome: terminalVerdict, isTerminal: false };
       }
-      return this.resolveDtmfIntent(fid, seq[seq.length - 1]);
+      // Without flow graph nodes/edges, do not guess key meaning (e.g. never assume '1' == confirmed)
+      return { outcome: 'unrecognized', isTerminal: false };
     }
 
     const nodeById = new Map();
@@ -1078,12 +1112,36 @@ class FlowService {
       }
 
       if (nType === 'gather_input') {
-        if (seqIdx >= seq.length) {
+        if (seqIdx >= steps.length) {
           return lastOutcome
             ? { outcome: lastOutcome, isTerminal: ['confirmed', 'cancelled', 'transferred'].includes(lastOutcome) }
             : { outcome: terminalVerdict, isTerminal: false };
         }
-        const digit = seq[seqIdx++];
+        const dtmfStep = steps[seqIdx++];
+        // Verify digit came from THIS played gather_input node when nodeId is available
+        if (dtmfStep.nodeId != null) {
+          const currentId = current.id != null ? String(current.id) : null;
+          if (playedNodeIds.size > 0 && !playedNodeIds.has(dtmfStep.nodeId)) {
+            return {
+              outcome: terminalVerdict !== 'no_input' ? terminalVerdict : 'unrecognized',
+              isTerminal: false
+            };
+          }
+          if (currentId && dtmfStep.nodeId !== currentId) {
+            const actualNode = nodeById.get(dtmfStep.nodeId);
+            if (!actualNode || String(actualNode.node_type || '').toLowerCase() !== 'gather_input') {
+              return {
+                outcome: terminalVerdict !== 'no_input' ? terminalVerdict : 'unrecognized',
+                isTerminal: false
+              };
+            }
+            // Re-anchor evaluation strictly to the actual node where the customer pressed the key
+            current = actualNode;
+            seqIdx--;
+            continue;
+          }
+        }
+        const digit = dtmfStep.digit;
         const dtmfEdge = outEdges.find(
           (e) => String(e.condition_type || '') === 'dtmf' && String(e.condition_value || '').trim() === digit
         );
@@ -1118,7 +1176,6 @@ class FlowService {
       return { outcome: lastOutcome, isTerminal: ['confirmed', 'cancelled', 'transferred'].includes(lastOutcome) };
     }
     return { outcome: terminalVerdict, isTerminal: false };
-    return this.resolveDtmfIntent(fid, seq[seq.length - 1]);
   }
 }
 

@@ -23,7 +23,7 @@ class CustomV1_0_0_Module {
    */
   detectTopic(headers = {}, payload = {}) {
     const headerEvent = String(headers['x-custom-webhook-event'] || '').toLowerCase().trim();
-    if (headerEvent === 'ping' || (payload && typeof payload === 'object' && payload.ping)) {
+    if (headerEvent === 'ping' || (payload && typeof payload === 'object' && (payload.ping || String(payload.entity || '').toLowerCase().trim() === 'ping'))) {
       return { entity: 'ping', action: 'ping' };
     }
     const rawEntity = String(payload?.entity || (headerEvent.startsWith('product.') ? 'product' : 'order')).toLowerCase();
@@ -102,21 +102,14 @@ class CustomV1_0_0_Module {
           external_product_id: String(extProdId).trim(),
           name: payload.name ? String(payload.name).trim() : `Product #${extProdId}`,
           sku: payload.sku ? String(payload.sku).trim() : null,
-          price: Number(payload.price ?? 0) || 0,
+          price: Number.isFinite(Number(payload.price)) && Number(payload.price) >= 0 ? Number(payload.price) : 0,
           description: payload.description ? String(payload.description) : null,
           is_active: action !== 'delete'
         }
       };
     }
 
-    // 3. Extract Order Identifier
-    const externalOrderId = payload.external_order_id !== undefined && payload.external_order_id !== null
-      ? String(payload.external_order_id).trim()
-      : (payload.order_id !== undefined && payload.order_id !== null
-          ? String(payload.order_id).trim()
-          : (payload.id !== undefined && payload.id !== null ? String(payload.id).trim() : null));
-
-    // 4. Extract Customer Information (reject non-scalar / array injection cleanly with 400)
+    // 3. Reject non-scalar / array injection cleanly with 400
     const asStringField = (val, fieldName) => {
       if (val === undefined || val === null) return null;
       if (typeof val !== 'string' && typeof val !== 'number') {
@@ -127,6 +120,13 @@ class CustomV1_0_0_Module {
       }
       return String(val).trim() || null;
     };
+
+    // Extract Order Identifier
+    const rawOrderId = payload.external_order_id !== undefined ? payload.external_order_id
+      : (payload.order_id !== undefined ? payload.order_id : payload.id);
+    const externalOrderId = asStringField(rawOrderId, 'external_order_id');
+
+    // 4. Extract Customer Information
 
     const customer = (payload.customer && typeof payload.customer === 'object' && !Array.isArray(payload.customer)) ? payload.customer : {};
     const rawCustomerName = payload.customer_name !== undefined ? payload.customer_name
@@ -141,10 +141,15 @@ class CustomV1_0_0_Module {
       : (payload.phone !== undefined ? payload.phone : customer.phone);
     const customerPhone = asStringField(rawCustomerPhone, 'customer_phone');
 
-    // 5. Extract Delivery Address
-    const shipping = payload.shipping_address || payload.shipping || {};
-    let deliveryAddress = payload.delivery_address || payload.address;
-    if (!deliveryAddress && typeof shipping === 'object') {
+    // 5. Extract Delivery Address (null or empty address is accepted)
+    const shipping = (payload.shipping_address && typeof payload.shipping_address === 'object' && !Array.isArray(payload.shipping_address))
+      ? payload.shipping_address
+      : ((payload.shipping && typeof payload.shipping === 'object' && !Array.isArray(payload.shipping)) ? payload.shipping : {});
+    let deliveryAddress = asStringField(
+      payload.delivery_address !== undefined ? payload.delivery_address : payload.address,
+      'delivery_address'
+    );
+    if (!deliveryAddress) {
       const parts = [
         shipping.address_1 || shipping.street,
         shipping.address_2,
@@ -152,12 +157,13 @@ class CustomV1_0_0_Module {
         shipping.state,
         shipping.postcode || shipping.zip,
         shipping.country
-      ].filter(Boolean);
+      ].filter((p) => typeof p === 'string' || typeof p === 'number')
+        .map((p) => String(p).trim())
+        .filter(Boolean);
       if (parts.length > 0) {
         deliveryAddress = parts.join(', ');
       }
     }
-    deliveryAddress = deliveryAddress ? String(deliveryAddress).trim() : null;
 
     // 6. Extract Line Items
     const rawItems = payload.items || payload.line_items || payload.products || [];
@@ -171,14 +177,17 @@ class CustomV1_0_0_Module {
               ? String(item.product_id).trim()
               : (item.id !== undefined ? String(item.id).trim() : ''));
 
-        const qty = Number(item.quantity !== undefined ? item.quantity : (item.qty || 1));
+        const parsedQty = Number(item.quantity !== undefined ? item.quantity : (item.qty !== undefined ? item.qty : 1));
+        const qty = Number.isFinite(parsedQty) && parsedQty >= 0 ? parsedQty : 1;
         const unitPrice = item.unit_price !== undefined && item.unit_price !== null
           ? String(item.unit_price).trim()
           : (item.price !== undefined && item.price !== null ? String(item.price).trim() : '0');
 
+        const parsedUnit = parseFloat(unitPrice);
+        const safeUnit = Number.isFinite(parsedUnit) && parsedUnit >= 0 ? parsedUnit : 0;
         const subtotal = item.subtotal !== undefined && item.subtotal !== null
           ? String(item.subtotal).trim()
-          : String((parseFloat(unitPrice) || 0) * (isNaN(qty) ? 1 : qty));
+          : String(safeUnit * qty);
 
         normalizedItems.push({
           external_product_id: extProdId,
@@ -192,11 +201,9 @@ class CustomV1_0_0_Module {
     }
 
     // 7. Order Total
-    const orderTotal = payload.order_total !== undefined && payload.order_total !== null
-      ? String(payload.order_total).trim()
-      : (payload.total !== undefined && payload.total !== null
-          ? String(payload.total).trim()
-          : (payload.amount !== undefined ? String(payload.amount).trim() : null));
+    const rawTotal = payload.order_total !== undefined ? payload.order_total
+      : (payload.total !== undefined ? payload.total : payload.amount);
+    const orderTotal = asStringField(rawTotal, 'order_total');
 
     // 8. Assemble Canonical Order DTO
     const canonicalDTO = {

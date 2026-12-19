@@ -46,4 +46,18 @@ function normalizePhone(rawPhone, defaultCountryCode = '+880') {
   return prefix + digits;
 }
 
-module.exports = { normalizePhone };
+/**
+ * Format any phone number into strict 11-digit BD dial format: 01XXXXXXXXX.
+ * - Strips non-digits and any leading country code (+88, 0088, or random prefix).
+ * - If 10 digits starting with '1' (missing leading '0'), prepends '0'.
+ * - If >= 11 digits, uses last 11 digits when starting with '01', otherwise '0' + last 10 digits when starting with '1'.
+ */
+function formatBdDialPhone(rawPhone) {
+  const digits = String(rawPhone ?? '').replace(/\D/g, '');
+  if (!digits) return null;
+  if (digits.length >= 11 && digits.slice(-11).startsWith('01')) return digits.slice(-11);
+  const last10 = digits.slice(-10);
+  return digits.length >= 10 && last10.startsWith('1') ? `0${last10}` : digits.slice(-11);
+}
+
+module.exports = { normalizePhone, formatBdDialPhone };

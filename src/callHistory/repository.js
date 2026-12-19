@@ -233,13 +233,13 @@ class CallHistoryRepository {
     const [rows] = await db.query(`
       SELECT 
         COUNT(*) AS total_calls,
-        SUM(CASE WHEN \`call_status\` = 'completed' THEN 1 ELSE 0 END) AS completed_calls,
+        SUM(CASE WHEN \`call_status\` IN ('completed', 'answer', 'answered') THEN 1 ELSE 0 END) AS completed_calls,
         SUM(CASE WHEN \`customer_response\` = 'confirmed' THEN 1 ELSE 0 END) AS confirmed_calls,
         SUM(CASE WHEN \`customer_response\` = 'cancelled' THEN 1 ELSE 0 END) AS cancelled_calls,
         SUM(CASE WHEN \`call_status\` = 'no_answer' THEN 1 ELSE 0 END) AS no_answer_calls,
         SUM(CASE WHEN \`call_status\` = 'busy' THEN 1 ELSE 0 END) AS busy_calls,
         SUM(CASE WHEN \`call_status\` = 'failed' THEN 1 ELSE 0 END) AS failed_calls,
-        AVG(CASE WHEN \`call_status\` = 'completed' THEN \`duration_seconds\` ELSE 0 END) AS avg_duration_seconds,
+        AVG(CASE WHEN \`call_status\` IN ('completed', 'answer', 'answered') THEN \`duration_seconds\` ELSE 0 END) AS avg_duration_seconds,
         SUM(\`duration_seconds\`) AS total_duration_seconds,
         SUM(CASE WHEN DATE(\`created_at\`) = CURDATE() THEN 1 ELSE 0 END) AS today_calls,
         COALESCE(SUM(\`cost_amount\`), 0) AS total_cost,
@@ -286,10 +286,48 @@ class CallHistoryRepository {
   async findBySessionId(callSessionId) {
     if (!callSessionId) return null;
     const [rows] = await db.query(
-      'SELECT id, business_id, order_id, call_session_id, call_status, customer_response FROM `call_history` WHERE `call_session_id` = ? LIMIT 1',
+      `SELECT id, business_id, order_id, call_session_id, attempt_number,
+              call_status, customer_response, dtmf_key, duration_seconds,
+              billsec, recording_url
+       FROM \`call_history\`
+       WHERE \`call_session_id\` = ?
+       LIMIT 1`,
       [String(callSessionId)]
     );
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Update an existing call history row in place (live progress / richer final snapshot).
+   * Preserves immutable identity fields (id, business_id, order_id, call_session_id, attempt_number).
+   */
+  async updateCallRecord(id, {
+    callStatus,
+    customerResponse,
+    dtmfKey = null,
+    durationSeconds = 0,
+    billsec = 0,
+    recordingUrl = null
+  }) {
+    await db.query(`
+      UPDATE \`call_history\`
+      SET \`call_status\` = ?,
+          \`customer_response\` = ?,
+          \`dtmf_key\` = ?,
+          \`duration_seconds\` = ?,
+          \`billsec\` = ?,
+          \`recording_url\` = ?
+      WHERE \`id\` = ?
+    `, [
+      callStatus,
+      customerResponse,
+      dtmfKey || null,
+      durationSeconds || 0,
+      billsec || 0,
+      recordingUrl || null,
+      id
+    ]);
+    return id;
   }
 
   /**

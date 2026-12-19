@@ -6,6 +6,7 @@
  */
 
 const { MAIN_ENGINE_URL, envInt } = require('../config/env');
+const { formatBdDialPhone } = require('./phoneNormalizer');
 const ENGINE_DEFAULT_TIMEOUT_MS = envInt('ENGINE_DEFAULT_TIMEOUT_MS', 60000, { min: 1000 });
 const ENGINE_ORIGINATE_TIMEOUT_MS = envInt('ENGINE_ORIGINATE_TIMEOUT_MS', 60000, { min: 1000 });
 const ENGINE_HANGUP_TIMEOUT_MS = envInt('ENGINE_HANGUP_TIMEOUT_MS', 15000, { min: 1000 });
@@ -60,7 +61,14 @@ async function requestEngine(path, { method = 'GET', body = null, timeoutMs = EN
 }
 
 async function originateCall(payload, timeoutMs = ENGINE_ORIGINATE_TIMEOUT_MS, accessToken = null) {
-  return await requestEngine('/runtime/calls/originate', { method: 'POST', body: payload, timeoutMs, accessToken });
+  let body = payload;
+  if (payload && typeof payload === 'object') {
+    body = { ...payload };
+    for (const key of ['phone', 'to']) {
+      if (body[key] !== undefined) body[key] = formatBdDialPhone(body[key]) || body[key];
+    }
+  }
+  return requestEngine('/runtime/calls/originate', { method: 'POST', body, timeoutMs, accessToken });
 }
 
 async function hangupCall(callId, timeoutMs = ENGINE_HANGUP_TIMEOUT_MS, accessToken = null) {
