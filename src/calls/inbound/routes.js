@@ -15,6 +15,7 @@
  * Endpoint: POST /api/v1/inbound/webhook/:business_code
  */
 
+const crypto = require('crypto');
 const express = require('express');
 const router = express.Router();
 const db = require('../../config/database');
@@ -28,6 +29,107 @@ const logService = require('../../log/service');
 const { normalizePhone } = require('../../utils/phoneNormalizer');
 const duplicateChecker = require('./duplicateChecker');
 
+const HMAC_MAX_SKEW_SECONDS = 300; // ±5 minutes replay window
+
+/**
+ * Verify strict HMAC-SHA256 inbound webhook signature.
+ * Signing formula: HMAC-SHA256(`${timestamp}.${rawBody}`, business.dialyra_token)
+ * Required headers:
+ *   - X-Dialyra-Timestamp: Unix timestamp in seconds (digits only, within ±300s)
+ *   - X-Dialyra-Signature: sha256=<64-char hex digest>
+ */
+function verifyInboundSignature(req, business, nowSeconds = Math.floor(Date.now() / 1000)) {
+  const secret = String(business?.dialyra_token || '').trim();
+  if (!secret) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'MISSING_SIGNING_SECRET',
+      message: 'Inbound webhook signing secret (dialyra_token) is not configured for this business.'
+    };
+  }
+
+  const headers = req?.headers || {};
+  const rawTimestamp = headers['x-dialyra-timestamp'];
+  const rawSignature = headers['x-dialyra-signature'];
+
+  if (
+    rawTimestamp === undefined || rawTimestamp === null || String(rawTimestamp).trim() === '' ||
+    rawSignature === undefined || rawSignature === null || String(rawSignature).trim() === ''
+  ) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'MISSING_SIGNATURE_HEADERS',
+      message: 'Missing required headers: X-Dialyra-Timestamp and X-Dialyra-Signature.'
+    };
+  }
+
+  const tsStr = String(rawTimestamp).trim();
+  if (!/^\d+$/.test(tsStr)) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'INVALID_TIMESTAMP',
+      message: 'X-Dialyra-Timestamp must be a valid Unix timestamp in seconds.'
+    };
+  }
+
+  const ts = Number(tsStr);
+  if (!Number.isSafeInteger(ts) || Math.abs(nowSeconds - ts) > HMAC_MAX_SKEW_SECONDS) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'EXPIRED_TIMESTAMP',
+      message: `X-Dialyra-Timestamp is outside the allowed ±${HMAC_MAX_SKEW_SECONDS}s window.`
+    };
+  }
+
+  const sigMatch = String(rawSignature).trim().match(/^sha256=([0-9a-fA-F]{64})$/);
+  if (!sigMatch) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'INVALID_SIGNATURE',
+      message: 'X-Dialyra-Signature must be formatted as sha256=<64-char hex>.'
+    };
+  }
+
+  if (req?.rawBody === undefined || req?.rawBody === null) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'INVALID_SIGNATURE',
+      message: 'Raw request body is unavailable for signature verification.'
+    };
+  }
+
+  const rawBodyBuf = Buffer.isBuffer(req.rawBody)
+    ? req.rawBody
+    : Buffer.from(String(req.rawBody), 'utf8');
+
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(tsStr)
+    .update('.')
+    .update(rawBodyBuf)
+    .digest('hex');
+
+  const providedBuf = Buffer.from(sigMatch[1].toLowerCase(), 'hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+
+  if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+    return {
+      ok: false,
+      statusCode: 401,
+      error: 'INVALID_SIGNATURE',
+      message: 'Invalid HMAC-SHA256 webhook signature.'
+    };
+  }
+
+  return { ok: true };
+}
+
 /**
  * Common inbound webhook request handler.
  * Supports both /webhook/:platform_tag/:business_code and /webhook/:business_code.
@@ -35,55 +137,6 @@ const duplicateChecker = require('./duplicateChecker');
 async function handleInboundWebhook(req, res) {
   const { business_code, platform_tag } = req.params;
   req.platform_tag = platform_tag || null;
-
-  // ---------------------------------------------------------------------------
-  // STEP 0: Pure-CPU Parse & Payload Hash Shortcut (0 DB queries on duplicate storms)
-  // ---------------------------------------------------------------------------
-  let detErrCached = null;
-  let parseResult = null;
-  let system = null;
-  let version = null;
-  let preOrderKey = null;
-  let prePayloadHash = null;
-
-  try {
-    const detection = detector.detect(req);
-    system = detection.system;
-    version = detection.version;
-    const moduleInstance = resolver.resolve(system, version);
-    parseResult = moduleInstance.parseRequest(req.body, req.headers);
-
-    if (parseResult && parseResult.success && !parseResult.isPing) {
-      const preEntity = parseResult.entity || 'order';
-      const preAction = parseResult.action || 'create';
-      const preDto = parseResult.data;
-      const preExtId = preEntity === 'product' ? preDto?.external_product_id : preDto?.external_order_id;
-      if (preExtId) {
-        preOrderKey = duplicateChecker.buildOrderKey(business_code, preEntity, preExtId);
-        prePayloadHash = duplicateChecker.computePayloadHash({
-          businessCode: business_code,
-          entity: preEntity,
-          action: preAction,
-          dto: preDto
-        });
-        if (
-          !duplicateChecker.isOrderBusy(preOrderKey) &&
-          duplicateChecker.isUnchangedDuplicate(preOrderKey, prePayloadHash)
-        ) {
-          return res.status(200).json({
-            code: `${preEntity}_${preAction === 'delete' ? 'deleted' : preAction === 'restore' ? 'restored' : preAction === 'update' ? 'updated' : 'received'}`,
-            status: 'unchanged_duplicate',
-            entity: preEntity,
-            action: preAction,
-            id: String(preExtId),
-            note: 'Identical payload already processed within TTL.'
-          });
-        }
-      }
-    }
-  } catch (detErr) {
-    detErrCached = detErr;
-  }
 
   // ---------------------------------------------------------------------------
   // STEP 1: STRICT SECURITY GATE - Validate Business Secret Code in Database
@@ -135,19 +188,77 @@ async function handleInboundWebhook(req, res) {
   }
 
   // ---------------------------------------------------------------------------
-  // STEP 2: Surface Deferred Determinator Errors (now that business.domain is known)
+  // STEP 1.5: STRICT HMAC-SHA256 SIGNATURE VERIFICATION (Before parse/dedupe)
   // ---------------------------------------------------------------------------
-  if (detErrCached) {
-    const statusCode = detErrCached.statusCode || 400;
-    await logService.logError(`Determinator rejected request for store '${business.domain}': ${detErrCached.message}`, {
+  const sigCheck = verifyInboundSignature(req, business);
+  if (!sigCheck.ok) {
+    await logService.logError(`Rejected inbound webhook for store '${business.domain}': ${sigCheck.message}`, {
       business_id: business.business_id,
-      context: { error_code: detErrCached.code, message: detErrCached.message, platform_tag }
+      context: { error_code: sigCheck.error, platform_tag, ip: req.ip }
+    }).catch(() => {});
+
+    return res.status(sigCheck.statusCode).json({
+      success: false,
+      error: sigCheck.error,
+      message: sigCheck.message
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // STEP 2: Determinator Parse & Duplicate Hash Shortcut (Authenticated Only)
+  // ---------------------------------------------------------------------------
+  let parseResult = null;
+  let system = null;
+  let version = null;
+  let preOrderKey = null;
+  let prePayloadHash = null;
+
+  try {
+    const detection = detector.detect(req);
+    system = detection.system;
+    version = detection.version;
+    const moduleInstance = resolver.resolve(system, version);
+    parseResult = moduleInstance.parseRequest(req.body, req.headers);
+
+    if (parseResult && parseResult.success && !parseResult.isPing) {
+      const preEntity = parseResult.entity || 'order';
+      const preAction = parseResult.action || 'create';
+      const preDto = parseResult.data;
+      const preExtId = preEntity === 'product' ? preDto?.external_product_id : preDto?.external_order_id;
+      if (preExtId) {
+        preOrderKey = duplicateChecker.buildOrderKey(business_code, preEntity, preExtId);
+        prePayloadHash = duplicateChecker.computePayloadHash({
+          businessCode: business_code,
+          entity: preEntity,
+          action: preAction,
+          dto: preDto
+        });
+        if (
+          !duplicateChecker.isOrderBusy(preOrderKey) &&
+          duplicateChecker.isUnchangedDuplicate(preOrderKey, prePayloadHash)
+        ) {
+          return res.status(200).json({
+            code: `${preEntity}_${preAction === 'delete' ? 'deleted' : preAction === 'restore' ? 'restored' : preAction === 'update' ? 'updated' : 'received'}`,
+            status: 'unchanged_duplicate',
+            entity: preEntity,
+            action: preAction,
+            id: String(preExtId),
+            note: 'Identical payload already processed within TTL.'
+          });
+        }
+      }
+    }
+  } catch (detErr) {
+    const statusCode = detErr.statusCode || 400;
+    await logService.logError(`Determinator rejected request for store '${business.domain}': ${detErr.message}`, {
+      business_id: business.business_id,
+      context: { error_code: detErr.code, message: detErr.message, platform_tag }
     });
 
     return res.status(statusCode).json({
       success: false,
-      error: detErrCached.code || 'DETERMINATOR_ERROR',
-      message: detErrCached.message
+      error: detErr.code || 'DETERMINATOR_ERROR',
+      message: detErr.message
     });
   }
 
@@ -338,7 +449,7 @@ async function handleExternalStatusSync(req, res) {
   const { business_code } = req.params;
   try {
     const [rows] = await db.query(
-      'SELECT id, business_code, order_status_actions FROM `business_settings` WHERE `business_code` = ? LIMIT 1',
+      'SELECT id, domain, business_code, dialyra_token, order_status_actions FROM `business_settings` WHERE `business_code` = ? LIMIT 1',
       [business_code]
     );
     if (!rows || rows.length === 0) {
@@ -350,6 +461,20 @@ async function handleExternalStatusSync(req, res) {
     }
 
     const business = rows[0];
+    const sigCheck = verifyInboundSignature(req, business);
+    if (!sigCheck.ok) {
+      await logService.logError(`Rejected external-status sync for store '${business.domain}': ${sigCheck.message}`, {
+        business_id: business.id,
+        context: { error_code: sigCheck.error, ip: req.ip }
+      }).catch(() => {});
+
+      return res.status(sigCheck.statusCode).json({
+        success: false,
+        error: sigCheck.error,
+        message: sigCheck.message
+      });
+    }
+
     let existingMap = {};
     if (business.order_status_actions) {
       try {
@@ -440,5 +565,7 @@ router.post('/webhook/:platform_tag/:business_code', handleInboundWebhook);
 
 // Backward Compatibility: Fallback for unversioned webhook calls (uses store's configured platform)
 router.post('/webhook/:business_code', handleInboundWebhook);
+
+router.verifyInboundSignature = verifyInboundSignature;
 
 module.exports = router;

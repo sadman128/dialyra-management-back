@@ -102,8 +102,6 @@ class StoreCallbackDispatcher {
         const token = String(target.secret).trim();
         if (token) {
           headers['X-Dialyra-Callback-Token'] = token;
-          const signature = crypto.createHmac('sha256', token).update(payloadString).digest('hex');
-          headers['X-Dialyra-Signature'] = `sha256=${signature}`;
         }
       }
 
@@ -154,8 +152,6 @@ class StoreCallbackDispatcher {
         const token = String(secret).trim();
         if (token) {
           headers['X-Dialyra-Callback-Token'] = token;
-          const signature = crypto.createHmac('sha256', token).update(payloadString).digest('hex');
-          headers['X-Dialyra-Signature'] = `sha256=${signature}`;
         }
       }
 
