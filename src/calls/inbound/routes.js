@@ -26,7 +26,8 @@ const productService = require('../../products/service');
 const orderService = require('../../orders/service');
 const flowService = require('../../flows/service');
 const logService = require('../../log/service');
-const { normalizePhone } = require('../../utils/phoneNormalizer');
+const { normalizePhone, formatBdDialPhone } = require('../../utils/phoneNormalizer');
+const { MAIN_ENGINE_URL } = require('../../config/env');
 const duplicateChecker = require('./duplicateChecker');
 
 const HMAC_MAX_SKEW_SECONDS = 300; // ±5 minutes replay window
@@ -548,6 +549,138 @@ async function handleExternalStatusSync(req, res) {
 }
 
 // -----------------------------------------------------------------------------
+// Agent Click-to-Call Originate Handler (/:business_code/agents/call/originate)
+// Bypasses payload modules (REST API, protected by same HMAC-SHA256 verification).
+// Proxies to Main Engine POST /agents/calls/originate using X-Dialyra-Access-Token ONLY.
+// -----------------------------------------------------------------------------
+async function handleAgentCallOriginate(req, res) {
+  const { business_code } = req.params;
+  try {
+    const [rows] = await db.query(
+      'SELECT id, external_business_id, domain, business_code, dialyra_token FROM `business_settings` WHERE `business_code` = ? LIMIT 1',
+      [business_code]
+    );
+    if (!rows || rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'BUSINESS_NOT_FOUND',
+        message: 'no business found'
+      });
+    }
+
+    const business = rows[0];
+    const sigCheck = verifyInboundSignature(req, business);
+    if (!sigCheck.ok) {
+      await logService.logError(`Rejected agent call originate for store '${business.domain}': ${sigCheck.message}`, {
+        business_id: business.id,
+        context: { error_code: sigCheck.error, ip: req.ip }
+      }).catch(() => {});
+
+      return res.status(sigCheck.statusCode).json({
+        success: false,
+        error: sigCheck.error,
+        message: sigCheck.message
+      });
+    }
+
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const rawExtension = body.extension !== undefined ? body.extension : body.from_extension;
+    const rawPhone = body.phone !== undefined ? body.phone : body.to;
+    const fromExtension = typeof rawExtension === 'string' || typeof rawExtension === 'number'
+      ? String(rawExtension).trim()
+      : '';
+    const phoneDigits = typeof rawPhone === 'string' || typeof rawPhone === 'number'
+      ? String(rawPhone).replace(/\D/g, '')
+      : '';
+    const formattedPhone = formatBdDialPhone(rawPhone);
+
+    if (!fromExtension) {
+      return res.status(400).json({
+        success: false,
+        error: 'MISSING_EXTENSION',
+        field: 'extension',
+        message: 'Agent extension (extension) is required.'
+      });
+    }
+
+    const isValidBdPhone = phoneDigits.length === 11 || (phoneDigits.startsWith('880') && phoneDigits.length === 13);
+    if (!formattedPhone || !isValidBdPhone) {
+      return res.status(400).json({
+        success: false,
+        error: 'INVALID_PHONE',
+        field: 'phone',
+        message: 'phone must be a valid 11-digit BD mobile number (or 13 digits with 880 prefix).'
+      });
+    }
+
+    const timeoutSeconds = Math.max(10, Math.min(120, parseInt(body.timeout_seconds, 10) || 30));
+    const enginePayload = {
+      business_id: Number(business.external_business_id || business.id),
+      from_extension: fromExtension,
+      to: formattedPhone,
+      to_type: 'external_number',
+      timeout_seconds: timeoutSeconds
+    };
+
+    const engineRes = await fetch(`${MAIN_ENGINE_URL}/agents/calls/originate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Dialyra-Access-Token': String(business.dialyra_token).trim()
+      },
+      body: JSON.stringify(enginePayload),
+      signal: AbortSignal.timeout(15000)
+    });
+
+    const rawText = await engineRes.text();
+    let engineData = {};
+    if (rawText && rawText.trim()) {
+      try {
+        engineData = JSON.parse(rawText);
+      } catch (_) {
+        engineData = { raw: rawText.slice(0, 300) };
+      }
+    }
+
+    if (!engineRes.ok) {
+      await logService.logError(
+        `Agent call originate failed in Main Engine for store '${business.domain}' (Ext ${fromExtension} -> ${formattedPhone}): HTTP ${engineRes.status}`,
+        { business_id: business.id, context: { from_extension: fromExtension, to: formattedPhone, status: engineRes.status } }
+      ).catch(() => {});
+
+      return res.status(engineRes.status || 502).json({
+        success: false,
+        error: 'AGENT_CALL_ORIGINATE_FAILED',
+        message: engineData?.message || engineData?.error || `Main Engine returned HTTP ${engineRes.status}.`
+      });
+    }
+
+    await logService.logSuccess(
+      `Agent call originated for store '${business.domain}': Ext ${fromExtension} -> ${formattedPhone}.`,
+      { business_id: business.id, context: { from_extension: fromExtension, to: formattedPhone } }
+    ).catch(() => {});
+
+    return res.status(200).json({
+      success: true,
+      message: `Call initiated from Ext ${fromExtension} to ${formattedPhone}.`,
+      from_extension: fromExtension,
+      to: formattedPhone,
+      data: engineData
+    });
+  } catch (err) {
+    await logService.logError(`Unexpected agent call originate error for code '${business_code}': ${err.message}`, {
+      context: { business_code, error: err.message }
+    }).catch(() => {});
+
+    return res.status(err.status || 500).json({
+      success: false,
+      error: 'AGENT_CALL_ORIGINATE_FAILED',
+      message: err.message
+    });
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Route Mounts
 // -----------------------------------------------------------------------------
 router.get('/modules', (req, res) => {
@@ -556,6 +689,9 @@ router.get('/modules', (req, res) => {
     platforms: resolver.getAvailableModules()
   });
 });
+
+// Direct REST API (bypasses payload modules, uses same HMAC-SHA256 verification)
+router.post('/:business_code/agents/call/originate', handleAgentCallOriginate);
 
 router.post('/webhook/:platform_tag/:business_code/external-status', handleExternalStatusSync);
 router.post('/webhook/:business_code/external-status', handleExternalStatusSync);
