@@ -655,9 +655,51 @@ async function handleAgentCallOriginate(req, res) {
       });
     }
 
+    if (engineData?.call_session_id) {
+      try {
+        const callHistoryService = require('../../callHistory/service');
+        let matchedOrder = null;
+        if (body.order_id !== undefined && body.order_id !== null && String(body.order_id).trim() !== '') {
+          const [oRows] = await db.query(
+            'SELECT id, retry_count FROM `orders` WHERE `business_id` = ? AND (`external_order_id` = ? OR `id` = ?) LIMIT 1',
+            [business.id, String(body.order_id).trim(), Number(body.order_id) || 0]
+          );
+          if (oRows && oRows.length > 0) matchedOrder = oRows[0];
+        }
+        if (!matchedOrder) {
+          const norm = normalizePhone(formattedPhone, '+880');
+          const [oRows] = await db.query(
+            'SELECT id, retry_count FROM `orders` WHERE `business_id` = ? AND (`customer_phone` = ? OR `customer_phone` = ?) ORDER BY `id` DESC LIMIT 1',
+            [business.id, norm || formattedPhone, formattedPhone]
+          );
+          if (oRows && oRows.length > 0) matchedOrder = oRows[0];
+        }
+        if (matchedOrder) {
+          await callHistoryService.recordCall({
+            businessId: business.id,
+            orderId: matchedOrder.id,
+            callSessionId: String(engineData.call_session_id),
+            attemptNumber: (Number(matchedOrder.retry_count) || 0) + 1,
+            callStatus: 'completed',
+            customerResponse: 'agent_call',
+            dtmfKey: null,
+            durationSeconds: 0,
+            billsec: 0,
+            callCost: 0,
+            recordingUrl: null
+          });
+        }
+      } catch (histErr) {
+        await logService.logError(
+          `Failed to record agent call history for store '${business.domain}': ${histErr.message}`,
+          { business_id: business.id, context: { call_session_id: engineData.call_session_id } }
+        ).catch(() => {});
+      }
+    }
+
     await logService.logSuccess(
       `Agent call originated for store '${business.domain}': Ext ${fromExtension} -> ${formattedPhone}.`,
-      { business_id: business.id, context: { from_extension: fromExtension, to: formattedPhone } }
+      { business_id: business.id, context: { from_extension: fromExtension, to: formattedPhone, call_session_id: engineData?.call_session_id || null } }
     ).catch(() => {});
 
     return res.status(200).json({
