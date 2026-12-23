@@ -57,17 +57,15 @@ class CallbackService {
    */
   getCallFinalizationState(data = {}) {
     const rawStatus = String(data?.status || '').toLowerCase().trim();
-    if (TERMINAL_STATUSES.has(rawStatus)) {
-      return { finalized: true, reason: `status:${rawStatus}`, viaTimelineOnly: false, isTransferConnected: false };
-    }
-
-    if (data?.ended_at || data?.call_ended_at || data?.template_values?.call_ended_at) {
-      return { finalized: true, reason: 'ended_at', viaTimelineOnly: false, isTransferConnected: false };
-    }
-
     const actions = Array.isArray(data?.timeline?.actions) ? data.timeline.actions : [];
     let sawTerminalAction = null;
     let sawTransferConnected = false;
+    let sawActiveFlowEvidence = Boolean(
+      data?.answered_at ||
+      data?.call_answered_at ||
+      data?.template_values?.call_answered_at ||
+      (Array.isArray(data?.timeline?.dtmf_events) && data.timeline.dtmf_events.length > 0)
+    );
 
     for (const a of actions) {
       if (!a) continue;
@@ -80,7 +78,22 @@ class CallbackService {
         if (!sawTerminalAction) sawTerminalAction = t;
       } else if (rt === 'runtime_hangup_action') {
         if (!sawTerminalAction) sawTerminalAction = 'runtime_hangup_action';
+      } else if (['flow.started', 'node.executed', 'node.entered', 'playback_completed', 'dtmf.wait_started', 'dtmf.received', 'dtmf.completed'].includes(t)) {
+        sawActiveFlowEvidence = true;
       }
+    }
+
+    if (TERMINAL_STATUSES.has(rawStatus)) {
+      // Main Engine can emit transient status:'no_answer' after OriginateResponse: Failure
+      // while the IVR flow is actively running (#5676). Keep polling until a real end event arrives.
+      if (rawStatus === 'no_answer' && sawActiveFlowEvidence && !sawTerminalAction && !data?.ended_at && !data?.call_ended_at && !data?.template_values?.call_ended_at) {
+        return { finalized: false, reason: 'active_flow_despite_no_answer', viaTimelineOnly: false, isTransferConnected: false };
+      }
+      return { finalized: true, reason: `status:${rawStatus}`, viaTimelineOnly: false, isTransferConnected: false };
+    }
+
+    if (data?.ended_at || data?.call_ended_at || data?.template_values?.call_ended_at) {
+      return { finalized: true, reason: 'ended_at', viaTimelineOnly: false, isTransferConnected: false };
     }
 
     if (sawTransferConnected) {
