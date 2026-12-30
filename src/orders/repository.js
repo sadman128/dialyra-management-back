@@ -90,8 +90,9 @@ class OrderRepository {
           \`order_total\`,
           \`call_status\`,
           \`resolved_flow_id\`,
+          \`call_mode\`,
           \`order_data\`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `, [
         orderData.business_id,
         orderData.external_order_id,
@@ -102,6 +103,7 @@ class OrderRepository {
         orderData.order_total,
         orderData.call_status || 'pending',
         orderData.resolved_flow_id,
+        orderData.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
         orderData.order_data ? JSON.stringify(orderData.order_data) : null
       ]);
 
@@ -140,13 +142,16 @@ class OrderRepository {
             \`order_id\`,
             \`customer_phone\`,
             \`flow_id\`,
+            \`call_mode\`,
             \`call_id\`,
             \`db_time\`,
             \`status\`,
             \`attempt_count\`,
             \`next_attempt_at\`
-          ) VALUES (?, ?, ?, ?, NULL, NULL, 'queued', 0, DATE_ADD(NOW(), INTERVAL ? MINUTE))
+          ) VALUES (?, ?, ?, ?, ?, NULL, NULL, 'queued', 0, DATE_ADD(NOW(), INTERVAL ? MINUTE))
           ON DUPLICATE KEY UPDATE 
+            \`flow_id\` = VALUES(\`flow_id\`),
+            \`call_mode\` = VALUES(\`call_mode\`),
             \`status\` = 'queued',
             \`call_id\` = NULL,
             \`db_time\` = NULL,
@@ -157,6 +162,7 @@ class OrderRepository {
           orderId,
           orderData.customer_phone,
           orderData.resolved_flow_id,
+          orderData.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
           delayMins,
           delayMins
         ]);
@@ -256,6 +262,9 @@ class OrderRepository {
       retry_count: first.retry_count,
       next_retry_at: first.next_retry_at,
       resolved_flow_id: first.resolved_flow_id,
+      call_mode: first.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
+      ai_summary: first.ai_summary || null,
+      ai_requests: first.ai_requests || null,
       callback_status: first.callback_status,
       callback_sent_at: first.callback_sent_at,
       order_data: first.order_data,
@@ -316,21 +325,22 @@ class OrderRepository {
   /**
    * Update resolved_flow_id on an order (and on any queued call_queue row).
    */
-  async updateOrderFlow(businessId, orderId, flowId) {
+  async updateOrderFlow(businessId, orderId, flowId, callMode = 'flow') {
+    const mode = callMode === 'ai_agent' ? 'ai_agent' : 'flow';
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
       const [res] = await conn.query(
-        'UPDATE `orders` SET `resolved_flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?',
-        [flowId, businessId, orderId]
+        'UPDATE `orders` SET `resolved_flow_id` = ?, `call_mode` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `id` = ?',
+        [flowId, mode, businessId, orderId]
       );
       if (res.affectedRows === 0) {
         await conn.rollback();
         return false;
       }
       await conn.query(
-        'UPDATE `call_queue` SET `flow_id` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `order_id` = ?',
-        [flowId, businessId, orderId]
+        'UPDATE `call_queue` SET `flow_id` = ?, `call_mode` = ?, `updated_at` = NOW() WHERE `business_id` = ? AND `order_id` = ?',
+        [flowId, mode, businessId, orderId]
       );
       await conn.commit();
       return true;
@@ -372,7 +382,7 @@ class OrderRepository {
 
       // 2. Lock order row and verify valid state transition inside transaction
       const [orderRows] = await conn.query(
-        'SELECT id, call_status, customer_phone, resolved_flow_id, retry_count FROM `orders` WHERE `business_id` = ? AND `id` = ? FOR UPDATE',
+        'SELECT id, call_status, customer_phone, resolved_flow_id, call_mode, retry_count FROM `orders` WHERE `business_id` = ? AND `id` = ? FOR UPDATE',
         [businessId, orderId]
       );
 
@@ -407,16 +417,17 @@ class OrderRepository {
 
       // 3. Insert or update call_queue row (preserving attempt_count across retries)
       await conn.query(`
-        INSERT INTO \`call_queue\` (\`business_id\`, \`order_id\`, \`customer_phone\`, \`flow_id\`, \`call_id\`, \`db_time\`, \`status\`, \`attempt_count\`, \`next_attempt_at\`)
-        VALUES (?, ?, ?, ?, NULL, NULL, 'queued', ?, NOW())
+        INSERT INTO \`call_queue\` (\`business_id\`, \`order_id\`, \`customer_phone\`, \`flow_id\`, \`call_mode\`, \`call_id\`, \`db_time\`, \`status\`, \`attempt_count\`, \`next_attempt_at\`)
+        VALUES (?, ?, ?, ?, ?, NULL, NULL, 'queued', ?, NOW())
         ON DUPLICATE KEY UPDATE 
           \`flow_id\` = VALUES(\`flow_id\`),
+          \`call_mode\` = VALUES(\`call_mode\`),
           \`status\` = 'queued',
           \`call_id\` = NULL,
           \`db_time\` = NULL,
           \`attempt_count\` = GREATEST(\`attempt_count\`, VALUES(\`attempt_count\`)),
           \`next_attempt_at\` = NOW()
-      `, [businessId, orderId, o.customer_phone, o.resolved_flow_id, priorAttempts]);
+      `, [businessId, orderId, o.customer_phone, o.resolved_flow_id, o.call_mode === 'ai_agent' ? 'ai_agent' : 'flow', priorAttempts]);
 
       await conn.commit();
       return true;
@@ -486,7 +497,7 @@ class OrderRepository {
    * @param {Object} data
    * @returns {Promise<boolean>}
    */
-  async updateOrderCallOutcome(orderId, { orderCallStatus, attemptCount, shouldRetry, delayMins = 5, externalOrderStatus = null }) {
+  async updateOrderCallOutcome(orderId, { orderCallStatus, attemptCount, shouldRetry, delayMins = 5, externalOrderStatus = null, aiSummary = null, aiRequests = null }) {
     const conn = await db.getConnection();
     try {
       await conn.beginTransaction();
@@ -507,6 +518,7 @@ class OrderRepository {
       const isAlreadyTerminal = ordRows.length > 0
         && ['confirmed', 'cancelled', 'transferred', 'dnc'].includes(ordRows[0].call_status);
 
+      const serializedAiRequests = Array.isArray(aiRequests) && aiRequests.length > 0 ? JSON.stringify(aiRequests) : null;
       // 3. Update orders and call_queue unless already in a terminal outcome
       if (!isAlreadyTerminal) {
         if (shouldRetry) {
@@ -514,21 +526,25 @@ class OrderRepository {
             UPDATE \`orders\`
             SET \`call_status\` = ?,
                 \`external_order_status\` = COALESCE(?, \`external_order_status\`),
+                \`ai_summary\` = COALESCE(?, \`ai_summary\`),
+                \`ai_requests\` = COALESCE(?, \`ai_requests\`),
                 \`retry_count\` = ?,
                 \`next_retry_at\` = DATE_ADD(NOW(), INTERVAL ? MINUTE),
                 \`updated_at\` = NOW()
             WHERE \`id\` = ?
-          `, [orderCallStatus, externalOrderStatus, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
+          `, [orderCallStatus, externalOrderStatus, aiSummary || null, serializedAiRequests, attemptCount, Math.max(0, parseInt(delayMins, 10) || 0), orderId]);
         } else {
           await conn.query(`
             UPDATE \`orders\`
             SET \`call_status\` = ?,
                 \`external_order_status\` = COALESCE(?, \`external_order_status\`),
+                \`ai_summary\` = COALESCE(?, \`ai_summary\`),
+                \`ai_requests\` = COALESCE(?, \`ai_requests\`),
                 \`retry_count\` = ?,
                 \`next_retry_at\` = NULL,
                 \`updated_at\` = NOW()
             WHERE \`id\` = ?
-          `, [orderCallStatus, externalOrderStatus, attemptCount, orderId]);
+          `, [orderCallStatus, externalOrderStatus, aiSummary || null, serializedAiRequests, attemptCount, orderId]);
         }
 
         if (shouldRetry && qRows.length > 0) {

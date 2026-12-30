@@ -105,13 +105,16 @@ class ProductService {
     const seenMissing = new Set();
     for (const item of items) {
       const extId = item.product_id !== undefined && item.product_id !== null ? String(item.product_id).trim() : null;
+      const itemName = String(item.product_name || item.name || '').trim() || `Product #${extId}`;
+      const rawItemPrice = Number(item.unit_price !== undefined ? item.unit_price : (item.price !== undefined ? item.price : 0));
+      const itemPrice = Number.isFinite(rawItemPrice) && rawItemPrice >= 0 ? rawItemPrice : 0;
       if (extId && !dbProductMap.has(extId) && !seenMissing.has(extId)) {
         seenMissing.add(extId);
         missingItems.push({
           external_product_id: extId,
-          name: item.name || `Product #${extId}`,
+          name: itemName,
           sku: item.sku || null,
-          price: Number(item.price || 0)
+          price: itemPrice
         });
       }
     }
@@ -126,15 +129,21 @@ class ProductService {
       const dbProduct = extId ? dbProductMap.get(extId) : null;
 
       const quantity = Math.max(1, parseInt(item.quantity, 10) || 1);
+      const rawItemPrice = Number(item.unit_price !== undefined ? item.unit_price : (item.price !== undefined ? item.price : 0));
+      const fallbackPrice = Number.isFinite(rawItemPrice) && rawItemPrice >= 0 ? rawItemPrice : 0;
+      const itemName = String(item.product_name || item.name || '').trim() || `Product #${extId || 'item'}`;
       const unitPrice = dbProduct
         ? Number(Number(dbProduct.price).toFixed(2))
-        : Number(Number(item.price || 0).toFixed(2));
-      const subtotal = Number((unitPrice * quantity).toFixed(2));
+        : Number(fallbackPrice.toFixed(2));
+      const rawSubtotal = item.subtotal !== undefined && item.subtotal !== null ? Number(item.subtotal) : NaN;
+      const subtotal = Number.isFinite(rawSubtotal) && rawSubtotal >= 0 && !dbProduct
+        ? Number(rawSubtotal.toFixed(2))
+        : Number((unitPrice * quantity).toFixed(2));
 
       return {
         product_id: dbProduct ? dbProduct.id : null,
         external_product_id: dbProduct ? dbProduct.external_product_id : extId,
-        product_name: dbProduct ? dbProduct.name : (item.name || `Product #${extId || 'item'}`),
+        product_name: dbProduct ? dbProduct.name : itemName,
         unit_price: unitPrice,
         quantity: quantity,
         subtotal: subtotal
@@ -218,7 +227,10 @@ class ProductService {
 
     return products.map(p => {
       const flowId = p.flow_id ? Number(p.flow_id) : Number(defaultFlowId);
-      const flowName = flowMap.get(flowId) || (flowId === 102 ? 'VIP Order Verification' : 'Standard Confirmation Flow');
+      const callMode = String(p.call_mode || '').toLowerCase() === 'ai_agent' ? 'ai_agent' : 'flow';
+      const flowName = callMode === 'ai_agent'
+        ? 'AI Agent Call'
+        : (flowMap.get(flowId) || (flowId === 102 ? 'VIP Order Verification' : 'Standard Confirmation Flow'));
 
       return {
         id: p.id,
@@ -232,6 +244,7 @@ class ProductService {
         active: Boolean(p.is_active),
         flow_id: flowId,
         flow_name: flowName,
+        call_mode: callMode,
         flowId: String(flowId),
         flowName: flowName,
         created_at: p.created_at ? p.created_at.toISOString() : null,
@@ -263,7 +276,10 @@ class ProductService {
     } catch (_) {}
 
     const flowId = p.flow_id ? Number(p.flow_id) : Number(defaultFlowId);
-    const flowName = flowMap.get(flowId) || (flowId === 102 ? 'VIP Order Verification' : 'Standard Confirmation Flow');
+    const callMode = String(p.call_mode || '').toLowerCase() === 'ai_agent' ? 'ai_agent' : 'flow';
+    const flowName = callMode === 'ai_agent'
+      ? 'AI Agent Call'
+      : (flowMap.get(flowId) || (flowId === 102 ? 'VIP Order Verification' : 'Standard Confirmation Flow'));
 
     return {
       id: p.id,
@@ -277,6 +293,7 @@ class ProductService {
       active: Boolean(p.is_active),
       flow_id: flowId,
       flow_name: flowName,
+      call_mode: callMode,
       flowId: String(flowId),
       flowName: flowName,
       created_at: p.created_at ? p.created_at.toISOString() : null,
@@ -440,24 +457,33 @@ class ProductService {
   /**
    * Assign or update flow override to a product.
    */
-  async assignProductFlow(businessId, productId, flowId) {
+  async assignProductFlow(businessId, productId, flowId, callMode = 'flow') {
     const existing = await productRepository.findProductById(businessId, productId);
     if (!existing) {
       throw new Error(`Product #${productId} not found.`);
     }
 
-    if (flowId) {
-      await productRepository.assignProductFlow(businessId, productId, Number(flowId));
+    const mode = String(callMode || '').toLowerCase().trim() === 'ai_agent' ? 'ai_agent' : 'flow';
+    if (mode === 'ai_agent') {
+      const targetFlowId = Number(flowId) > 0 ? Number(flowId) : Number(existing.flow_id || await productRepository.getDefaultFlowId(businessId) || 101);
+      await productRepository.assignProductFlow(businessId, productId, targetFlowId, 'ai_agent');
+    } else if (flowId) {
+      await productRepository.assignProductFlow(businessId, productId, Number(flowId), 'flow');
     } else {
       await productRepository.removeProductFlow(businessId, productId);
     }
 
-    await logService.logSuccess(`Product #${productId} mapped to Flow #${flowId || 'None (Default)'}.`, {
-      business_id: businessId,
-      context: { product_id: productId, flow_id: flowId }
-    });
+    await logService.logSuccess(
+      mode === 'ai_agent'
+        ? `Product #${productId} mapped to AI Agent Call.`
+        : `Product #${productId} mapped to Flow #${flowId || 'None (Default)'}.`,
+      {
+        business_id: businessId,
+        context: { product_id: productId, flow_id: flowId, call_mode: mode }
+      }
+    );
 
-    return { success: true, flow_id: flowId };
+    return { success: true, flow_id: flowId, call_mode: mode };
   }
 
   // ---------------------------------------------------------------------------

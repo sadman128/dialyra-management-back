@@ -10,6 +10,15 @@ const settingsRepository = require('./repository');
 const logService = require('../log/service');
 const { validateSafeWebhookUrl } = require('../utils/urlSecurity');
 const { normalizePhone } = require('../utils/phoneNormalizer');
+const {
+  AI_CALL_VOICES,
+  DEFAULT_AI_CALL_VOICE,
+  DEFAULT_AI_CALL_MAX_DURATION_SEC,
+  DEFAULT_AI_CALL_INSTRUCTION,
+  normalizeCallMode,
+  normalizeAiVoice,
+  normalizeAiMaxDuration
+} = require('../config/aiCalls');
 
 class BusinessSettingsService {
   /**
@@ -69,6 +78,12 @@ class BusinessSettingsService {
       call_delay_mins: Number(raw.call_delay_mins || 0),
       max_retry: Number(raw.max_retry || 2),
       default_flow_id: Number(raw.default_flow_id || 101),
+      call_mode: normalizeCallMode(raw.call_mode),
+      ai_call_instruction: raw.ai_call_instruction || DEFAULT_AI_CALL_INSTRUCTION,
+      default_ai_call_instruction: DEFAULT_AI_CALL_INSTRUCTION,
+      ai_call_voice: normalizeAiVoice(raw.ai_call_voice || DEFAULT_AI_CALL_VOICE),
+      ai_call_max_duration_sec: normalizeAiMaxDuration(raw.ai_call_max_duration_sec || DEFAULT_AI_CALL_MAX_DURATION_SEC),
+      ai_call_voices: AI_CALL_VOICES,
       callback_url: raw.callback_url || null,
       callback_secret: raw.callback_secret || null,
       dialyra_token: raw.dialyra_token || null,
@@ -135,6 +150,22 @@ class BusinessSettingsService {
     if (payload.default_flow_id !== undefined) {
       const df = parseInt(payload.default_flow_id, 10);
       if (!isNaN(df) && df > 0) updates.default_flow_id = df;
+    }
+
+    if (payload.call_mode !== undefined) {
+      updates.call_mode = normalizeCallMode(payload.call_mode);
+    }
+
+    if (payload.ai_call_instruction !== undefined) {
+      updates.ai_call_instruction = payload.ai_call_instruction === null ? null : String(payload.ai_call_instruction);
+    }
+
+    if (payload.ai_call_voice !== undefined) {
+      updates.ai_call_voice = normalizeAiVoice(payload.ai_call_voice);
+    }
+
+    if (payload.ai_call_max_duration_sec !== undefined) {
+      updates.ai_call_max_duration_sec = normalizeAiMaxDuration(payload.ai_call_max_duration_sec);
     }
 
     if (payload.default_country_code !== undefined && payload.default_country_code.trim()) {

@@ -45,7 +45,7 @@ const INSTANT_TRANSFER_EVENTS = new Set([
 ]);
 
 const TERMINAL_RESPONSES = new Set(['confirmed', 'cancelled', 'transferred']);
-const PLACEHOLDER_RESPONSES = new Set(['none', 'in_progress', 'unrecognized', 'timeout_hangup']);
+const PLACEHOLDER_RESPONSES = new Set(['none', 'in_progress', 'unrecognized', 'timeout_hangup', 'no_answer']);
 
 class CallbackService {
   /**

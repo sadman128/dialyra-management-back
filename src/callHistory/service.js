@@ -51,6 +51,13 @@ class CallHistoryService {
       recording_status: 'coming_soon',
       recording_message: 'Audio recording is coming soon. The Dialyra voice engine does not currently store call audio recordings.',
       flow_id: c.resolved_flow_id,
+      call_mode: c.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
+      ai_summary: c.ai_summary || null,
+      ai_requests: (() => {
+        if (!c.ai_requests) return [];
+        if (Array.isArray(c.ai_requests)) return c.ai_requests;
+        try { const p = JSON.parse(c.ai_requests); return Array.isArray(p) ? p : []; } catch { return []; }
+      })(),
       order_total: c.order_total ? `৳ ${Number(c.order_total).toLocaleString('en-US')}` : null,
       created_at: c.created_at ? new Date(c.created_at).toISOString() : null
     }));
@@ -101,6 +108,13 @@ class CallHistoryService {
       recording_status: 'coming_soon',
       recording_message: 'Audio recording is coming soon. The Dialyra voice engine does not currently store call audio recordings.',
       flow_id: call.resolved_flow_id,
+      call_mode: call.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
+      ai_summary: call.ai_summary || null,
+      ai_requests: (() => {
+        if (!call.ai_requests) return [];
+        if (Array.isArray(call.ai_requests)) return call.ai_requests;
+        try { const p = JSON.parse(call.ai_requests); return Array.isArray(p) ? p : []; } catch { return []; }
+      })(),
       order_total: call.order_total ? `৳ ${Number(call.order_total).toLocaleString('en-US')}` : null,
       items: call.items || [],
       created_at: call.created_at ? new Date(call.created_at).toISOString() : null

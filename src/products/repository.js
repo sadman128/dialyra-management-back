@@ -209,7 +209,8 @@ class ProductRepository {
         p.is_active,
         p.created_at,
         p.updated_at,
-        COALESCE(pfl.flow_id, bs.default_flow_id) AS flow_id
+        COALESCE(pfl.flow_id, bs.default_flow_id) AS flow_id,
+        COALESCE(pfl.call_mode, bs.call_mode, 'flow') AS call_mode
       FROM \`products\` p
       LEFT JOIN \`product_flow_list\` pfl ON p.id = pfl.product_id
       LEFT JOIN \`business_settings\` bs ON bs.id = p.business_id
@@ -235,7 +236,8 @@ class ProductRepository {
         p.is_active,
         p.created_at,
         p.updated_at,
-        COALESCE(pfl.flow_id, bs.default_flow_id) AS flow_id
+        COALESCE(pfl.flow_id, bs.default_flow_id) AS flow_id,
+        COALESCE(pfl.call_mode, bs.call_mode, 'flow') AS call_mode
       FROM \`products\` p
       LEFT JOIN \`product_flow_list\` pfl ON p.id = pfl.product_id
       LEFT JOIN \`business_settings\` bs ON bs.id = p.business_id
@@ -350,12 +352,13 @@ class ProductRepository {
   /**
    * Assign or update an IVR flow override for a specific product.
    */
-  async assignProductFlow(businessId, productId, flowId) {
+  async assignProductFlow(businessId, productId, flowId, callMode = 'flow') {
+    const mode = callMode === 'ai_agent' ? 'ai_agent' : 'flow';
     await db.query(`
-      INSERT INTO \`product_flow_list\` (\`business_id\`, \`product_id\`, \`flow_id\`)
-      VALUES (?, ?, ?)
-      ON DUPLICATE KEY UPDATE \`flow_id\` = VALUES(\`flow_id\`)
-    `, [businessId, productId, flowId]);
+      INSERT INTO \`product_flow_list\` (\`business_id\`, \`product_id\`, \`flow_id\`, \`call_mode\`)
+      VALUES (?, ?, ?, ?)
+      ON DUPLICATE KEY UPDATE \`flow_id\` = VALUES(\`flow_id\`), \`call_mode\` = VALUES(\`call_mode\`)
+    `, [businessId, productId, flowId, mode]);
 
     return true;
   }

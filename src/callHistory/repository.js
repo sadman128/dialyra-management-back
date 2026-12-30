@@ -98,6 +98,9 @@ class CallHistoryRepository {
         ch.billsec,
         ch.cost_amount,
         ch.recording_url,
+        ch.call_mode,
+        ch.ai_summary,
+        ch.ai_requests,
         ch.created_at,
         o.external_order_id,
         o.customer_name,
@@ -196,6 +199,9 @@ class CallHistoryRepository {
       billsec: first.billsec,
       cost_amount: first.cost_amount,
       recording_url: first.recording_url,
+      call_mode: first.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
+      ai_summary: first.ai_summary || null,
+      ai_requests: first.ai_requests || null,
       created_at: first.created_at,
       external_order_id: first.external_order_id,
       customer_name: first.customer_name,
@@ -288,7 +294,7 @@ class CallHistoryRepository {
     const [rows] = await db.query(
       `SELECT id, business_id, order_id, call_session_id, attempt_number,
               call_status, customer_response, dtmf_key, duration_seconds,
-              billsec, recording_url
+              billsec, recording_url, call_mode, ai_summary, ai_requests
        FROM \`call_history\`
        WHERE \`call_session_id\` = ?
        LIMIT 1`,
@@ -307,8 +313,11 @@ class CallHistoryRepository {
     dtmfKey = null,
     durationSeconds = 0,
     billsec = 0,
-    recordingUrl = null
+    recordingUrl = null,
+    aiSummary = null,
+    aiRequests = null
   }) {
+    const serializedReqs = Array.isArray(aiRequests) && aiRequests.length > 0 ? JSON.stringify(aiRequests) : null;
     await db.query(`
       UPDATE \`call_history\`
       SET \`call_status\` = ?,
@@ -316,7 +325,9 @@ class CallHistoryRepository {
           \`dtmf_key\` = ?,
           \`duration_seconds\` = ?,
           \`billsec\` = ?,
-          \`recording_url\` = ?
+          \`recording_url\` = ?,
+          \`ai_summary\` = COALESCE(?, \`ai_summary\`),
+          \`ai_requests\` = COALESCE(?, \`ai_requests\`)
       WHERE \`id\` = ?
     `, [
       callStatus,
@@ -325,6 +336,8 @@ class CallHistoryRepository {
       durationSeconds || 0,
       billsec || 0,
       recordingUrl || null,
+      aiSummary || null,
+      serializedReqs,
       id
     ]);
     return id;
@@ -347,14 +360,18 @@ class CallHistoryRepository {
     durationSeconds = 0,
     billsec = 0,
     costAmount = 0.00,
-    recordingUrl = null
+    recordingUrl = null,
+    callMode = 'flow',
+    aiSummary = null,
+    aiRequests = null
   }) {
+    const serializedReqs = Array.isArray(aiRequests) && aiRequests.length > 0 ? JSON.stringify(aiRequests) : null;
     const [result] = await db.query(`
       INSERT INTO \`call_history\` (
         \`business_id\`, \`order_id\`, \`call_session_id\`, \`attempt_number\`,
         \`call_status\`, \`customer_response\`, \`dtmf_key\`, \`duration_seconds\`,
-        \`billsec\`, \`cost_amount\`, \`recording_url\`, \`created_at\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
+        \`billsec\`, \`cost_amount\`, \`recording_url\`, \`call_mode\`, \`ai_summary\`, \`ai_requests\`, \`created_at\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())
     `, [
       businessId,
       orderId,
@@ -366,7 +383,10 @@ class CallHistoryRepository {
       durationSeconds || 0,
       billsec || 0,
       costAmount || 0.00,
-      recordingUrl || null
+      recordingUrl || null,
+      callMode === 'ai_agent' ? 'ai_agent' : 'flow',
+      aiSummary || null,
+      serializedReqs
     ]);
 
     return result.insertId;

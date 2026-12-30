@@ -9,6 +9,8 @@ const cronQueuedRepo = require('./repository');
 const businessSettingsService = require('../../businessSettings/service');
 const logService = require('../../log/service');
 const storeCallback = require('../../utils/storeCallback');
+const { isAiCallMode } = require('../../config/aiCalls');
+const { buildAiCallPayload } = require('../../utils/aiCallContext');
 const { envInt } = require('../../config/env');
 
 const CRON_ORIGINATE_TIMEOUT_MS = envInt('CRON_ORIGINATE_TIMEOUT_MS', 60000, { min: 1000 });
@@ -70,28 +72,43 @@ class CronQueuedService {
       // 3. Fire Main Engine call asynchronously without blocking loop (moves to next call immediately)
       const fallbackSessionId = `q_${item.business_id}_${item.order_id}_${Date.now()}`;
       const extOrderId = String(item.external_order_id || item.order_id);
-      const payload = {
-        call_session_id: fallbackSessionId,
-        order_id: extOrderId,
-        external_order_id: extOrderId,
-        flow_id: item.resolved_flow_id || item.flow_id || item.default_flow_id || 101,
-        phone: item.customer_phone,
-        to: item.customer_phone,
-        callback_url: `${BACKEND_CALLBACK_BASE}/api/v1/dialyra-callback`,
-        webhook_variables: {
+      const isAiCall = isAiCallMode(item.call_mode);
+
+      let originPromise;
+      if (isAiCall) {
+        const orderItems = await cronQueuedRepo.getOrderItems(item.order_id).catch(() => []);
+        const aiPayload = buildAiCallPayload(item, orderItems);
+        void logService.log('info', `[QueuedCron] Originating AI Agent call for Order #${item.order_id}`, {
+          business_id: item.business_id,
+          context: { queue_id: item.queue_id, order_id: item.order_id, phone: item.customer_phone, call_mode: 'ai_agent', voice: aiPayload.voice, has_token: Boolean(item.dialyra_token) }
+        });
+        originPromise = cronQueuedRepo.originateAiCall(aiPayload, CRON_ORIGINATE_TIMEOUT_MS, item.dialyra_token || null);
+      } else {
+        const payload = {
+          call_session_id: fallbackSessionId,
           order_id: extOrderId,
           external_order_id: extOrderId,
-          internal_order_id: String(item.order_id),
-          customer_name: String(item.customer_name || 'Customer'),
-          order_total: String(item.order_total || '0')
-        }
-      };
+          flow_id: item.resolved_flow_id || item.flow_id || item.default_flow_id || 101,
+          phone: item.customer_phone,
+          to: item.customer_phone,
+          callback_url: `${BACKEND_CALLBACK_BASE}/api/v1/dialyra-callback`,
+          webhook_variables: {
+            order_id: extOrderId,
+            external_order_id: extOrderId,
+            internal_order_id: String(item.order_id),
+            customer_name: String(item.customer_name || 'Customer'),
+            order_total: String(item.order_total || '0')
+          }
+        };
 
-      void logService.log('info', `[QueuedCron] Originating call for Order #${item.order_id}`, {
-        business_id: item.business_id,
-        context: { queue_id: item.queue_id, order_id: item.order_id, phone: item.customer_phone, flow_id: payload.flow_id, has_token: Boolean(item.dialyra_token) }
-      });
-      const dispatchPromise = cronQueuedRepo.originateCall(payload, CRON_ORIGINATE_TIMEOUT_MS, item.dialyra_token || null)
+        void logService.log('info', `[QueuedCron] Originating call for Order #${item.order_id}`, {
+          business_id: item.business_id,
+          context: { queue_id: item.queue_id, order_id: item.order_id, phone: item.customer_phone, flow_id: payload.flow_id, has_token: Boolean(item.dialyra_token) }
+        });
+        originPromise = cronQueuedRepo.originateCall(payload, CRON_ORIGINATE_TIMEOUT_MS, item.dialyra_token || null);
+      }
+
+      const dispatchPromise = originPromise
         .then(async (ack) => {
           const callId = ack.call_session_id || ack.call_id || fallbackSessionId;
           await cronQueuedRepo.saveEngagedCallId(item.queue_id, item.order_id, callId);

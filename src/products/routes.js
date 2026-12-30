@@ -142,7 +142,8 @@ router.put('/:id/flow', async (req, res) => {
 
     const businessId = req.businessId;
     const flowId = req.body?.flow_id !== undefined ? req.body.flow_id : req.body?.flowId;
-    const result = await productService.assignProductFlow(businessId, id, flowId);
+    const callMode = req.body?.call_mode !== undefined ? req.body.call_mode : req.body?.callMode;
+    const result = await productService.assignProductFlow(businessId, id, flowId, callMode);
     return res.status(200).json(result);
   } catch (err) {
     const status = err.message && err.message.includes('not found') ? 404 : 400;

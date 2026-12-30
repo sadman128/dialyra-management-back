@@ -85,7 +85,8 @@ router.put('/:id/flow', async (req, res) => {
       return res.status(400).json({ success: false, error: 'INVALID_ID', message: 'Order ID must be a positive integer.' });
     }
     const flowId = req.body?.flow_id !== undefined ? req.body.flow_id : req.body?.flowId;
-    const result = await orderService.updateOrderFlow(req.businessId, id, flowId);
+    const callMode = req.body?.call_mode !== undefined ? req.body.call_mode : req.body?.callMode;
+    const result = await orderService.updateOrderFlow(req.businessId, id, flowId, callMode);
     return res.status(200).json(result);
   } catch (err) {
     return res.status(err.status || 400).json({

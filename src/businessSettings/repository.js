@@ -50,6 +50,7 @@ class BusinessSettingsRepository {
       'domain', 'default_country_code', 'timezone', 'call_enabled',
       'inbound_call_enabled', 'instant_call', 'concurrent_calls', 'auto_retry',
       'retry_delay_mins', 'call_delay_mins', 'max_retry', 'default_flow_id',
+      'call_mode', 'ai_call_instruction', 'ai_call_voice', 'ai_call_max_duration_sec',
       'callback_url', 'callback_secret', 'platform', 'platform_version',
       'order_status_actions'
     ];

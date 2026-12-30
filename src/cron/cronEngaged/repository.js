@@ -27,6 +27,7 @@ class CronEngagedRepository {
         cq.order_id,
         cq.customer_phone,
         cq.flow_id,
+        COALESCE(cq.call_mode, o.call_mode, 'flow') AS call_mode,
         cq.call_id,
         cq.db_time,
         cq.attempt_count,
@@ -156,6 +157,10 @@ class CronEngagedRepository {
 
   async fetchEngineCallHistory(callId, jwtToken = null) {
     return engineClient.fetchCallHistoryBySession(callId, ENGAGED_ENGINE_TIMEOUT_MS, jwtToken);
+  }
+
+  async fetchAiCallResult(callId, accessToken = null) {
+    return engineClient.fetchAiCallResult(callId, ENGAGED_ENGINE_TIMEOUT_MS, accessToken);
   }
 
   async hangupEngineCall(callId, accessToken = null) {

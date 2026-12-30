@@ -7,6 +7,7 @@
 
 const { MAIN_ENGINE_URL, envInt } = require('../config/env');
 const { formatBdDialPhone } = require('./phoneNormalizer');
+const { AI_INSTRUCTION_FILE_THRESHOLD, DEFAULT_AI_CALL_VOICE, DEFAULT_AI_CALL_MAX_DURATION_SEC } = require('../config/aiCalls');
 const ENGINE_DEFAULT_TIMEOUT_MS = envInt('ENGINE_DEFAULT_TIMEOUT_MS', 60000, { min: 1000 });
 const ENGINE_ORIGINATE_TIMEOUT_MS = envInt('ENGINE_ORIGINATE_TIMEOUT_MS', 60000, { min: 1000 });
 const ENGINE_HANGUP_TIMEOUT_MS = envInt('ENGINE_HANGUP_TIMEOUT_MS', 15000, { min: 1000 });
@@ -95,10 +96,120 @@ async function fetchSipTrunks(timeoutMs = ENGINE_SIP_TRUNKS_TIMEOUT_MS) {
   return requestEngine('/sip-trunks', { method: 'GET', timeoutMs });
 }
 
+function resolveEngineV3BaseUrl() {
+  const base = String(MAIN_ENGINE_URL || '').replace(/\/+$/, '');
+  if (!base) return '';
+  if (/\/api\/v3$/i.test(base)) return base;
+  if (/\/api\/v2$/i.test(base)) return base.replace(/\/api\/v2$/i, '/api/v3');
+  return `${base}/api/v3`;
+}
+
+/**
+ * Originate a v3 AI Agent call.
+ * Sends application/json for normal prompts and multipart/form-data (.txt file) when
+ * instruction length exceeds AI_INSTRUCTION_FILE_THRESHOLD.
+ */
+async function originateAiCall({
+  phone,
+  instruction,
+  context = null,
+  voice = DEFAULT_AI_CALL_VOICE,
+  maxDurationSec = DEFAULT_AI_CALL_MAX_DURATION_SEC,
+  sipTrunkId = null
+} = {}, timeoutMs = ENGINE_ORIGINATE_TIMEOUT_MS, accessToken = null) {
+  const v3Base = resolveEngineV3BaseUrl();
+  const url = `${v3Base}/runtime/ai/calls/originate`;
+  const tok = accessToken || INTERNAL_API_KEY;
+  const dialPhone = formatBdDialPhone(phone) || String(phone || '').trim();
+  const promptText = String(instruction || '').trim();
+  const useFileUpload = promptText.length > AI_INSTRUCTION_FILE_THRESHOLD;
+
+  const headers = {};
+  if (tok) headers['X-Dialyra-Access-Token'] = tok;
+
+  let body;
+  if (useFileUpload) {
+    const form = new FormData();
+    form.append('phone', dialPhone);
+    form.append('voice', voice || DEFAULT_AI_CALL_VOICE);
+    form.append('max_duration_sec', String(maxDurationSec || DEFAULT_AI_CALL_MAX_DURATION_SEC));
+    if (sipTrunkId != null && Number.isInteger(Number(sipTrunkId)) && Number(sipTrunkId) > 0) {
+      form.append('sip_trunk_id', String(sipTrunkId));
+    }
+    form.append('instruction', new Blob([promptText], { type: 'text/plain' }), 'instruction.txt');
+    if (context && typeof context === 'object' && Object.keys(context).length > 0) {
+      form.append('context', JSON.stringify(context));
+    }
+    body = form;
+  } else {
+    headers['Content-Type'] = 'application/json';
+    const jsonBody = {
+      phone: dialPhone,
+      instruction: promptText,
+      voice: voice || DEFAULT_AI_CALL_VOICE,
+      max_duration_sec: maxDurationSec || DEFAULT_AI_CALL_MAX_DURATION_SEC
+    };
+    if (sipTrunkId != null && Number.isInteger(Number(sipTrunkId)) && Number(sipTrunkId) > 0) {
+      jsonBody.sip_trunk_id = Number(sipTrunkId);
+    }
+    if (context && typeof context === 'object' && Object.keys(context).length > 0) {
+      jsonBody.context = context;
+    }
+    body = JSON.stringify(jsonBody);
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body,
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+
+  const data = await safeParseJsonResponse(res);
+  if (!res.ok) {
+    const msg = data && (data.message || data.error) ? (data.message || data.error) : `Main Engine AI originate HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data || {};
+}
+
+/**
+ * Poll short AI call result from v3 endpoint.
+ * Returns null on 404.
+ */
+async function fetchAiCallResult(callId, timeoutMs = ENGINE_HISTORY_TIMEOUT_MS, accessToken = null) {
+  const v3Base = resolveEngineV3BaseUrl();
+  const url = `${v3Base}/runtime/ai/calls/${encodeURIComponent(callId)}/result`;
+  const tok = accessToken || INTERNAL_API_KEY;
+  const headers = {};
+  if (tok) headers['X-Dialyra-Access-Token'] = tok;
+
+  const res = await fetch(url, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (res.status === 404) return null;
+  const data = await safeParseJsonResponse(res);
+  if (!res.ok) {
+    const msg = data && (data.message || data.error) ? (data.message || data.error) : `Main Engine AI result HTTP ${res.status}`;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data || {};
+}
+
 module.exports = {
   safeParseJsonResponse,
   requestEngine,
   originateCall,
+  originateAiCall,
+  fetchAiCallResult,
   hangupCall,
   fetchCallHistoryBySession,
   fetchSipTrunks

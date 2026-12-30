@@ -9,8 +9,11 @@
 const cronEngagedRepo = require('./repository');
 const callHistoryService = require('../../callHistory/service');
 const callbackService = require('../../calls/callback/service');
+const orderService = require('../../orders/service');
 const logService = require('../../log/service');
 const storeCallback = require('../../utils/storeCallback');
+const { isAiCallMode } = require('../../config/aiCalls');
+const { mapAiResultToOutcome } = require('../../utils/aiCallContext');
 const { envInt } = require('../../config/env');
 
 const ENGAGED_TIMEOUT_SECONDS = envInt('ENGAGED_TIMEOUT_SECONDS', 300, { min: 10 }); // 5 minutes max wait for response
@@ -51,6 +54,71 @@ class CronEngagedService {
   }
 
   /**
+   * Process a polled AI Agent call result (`/api/v3/runtime/ai/calls/:id/result`).
+   * Upserts call_history live on every update, and updates orders/queue/concurrency ONLY when finalized.
+   */
+  async _handleAiCallPoll(aiResult, item, { forceFinalize = false } = {}) {
+    const mapped = mapAiResultToOutcome(aiResult);
+    const sessionKey = String(item.call_id);
+    const existing = await callHistoryService.getCallBySessionId(sessionKey);
+    const attemptNumber = existing ? (Number(existing.attempt_number) || 1) : ((Number(item.attempt_count) || 0) + 1);
+
+    const recordData = {
+      businessId: item.business_id,
+      orderId: item.order_id,
+      callSessionId: sessionKey,
+      attemptNumber,
+      callStatus: mapped.callStatus,
+      customerResponse: mapped.customerResponse,
+      dtmfKey: null,
+      durationSeconds: mapped.durationSeconds,
+      billsec: mapped.billsec,
+      costAmount: 0.00,
+      recordingUrl: null,
+      callMode: 'ai_agent',
+      aiSummary: mapped.aiSummary,
+      aiRequests: mapped.aiRequests
+    };
+
+    if (!existing) {
+      await callHistoryService.recordCall(recordData);
+    } else {
+      await callHistoryService.updateCall(existing.id, recordData);
+    }
+
+    if (!mapped.finalized && !forceFinalize) {
+      return { finalized: false, mapped };
+    }
+
+    const order = await orderService.findOrder(item.order_id, item.customer_phone, {
+      businessId: item.business_id,
+      internalOrderId: item.order_id
+    });
+    if (order) {
+      const settings = await orderService.getBusinessSettings(item.business_id) || {
+        auto_retry: item.auto_retry,
+        retry_delay_mins: item.retry_delay_mins,
+        max_retry: item.max_retry
+      };
+      await orderService.handleCallOutcome(order, {
+        customerResponse: mapped.customerResponse,
+        orderCallStatus: mapped.orderCallStatus,
+        isTerminal: mapped.isTerminal,
+        settings,
+        attemptNumber,
+        dtmfKey: null,
+        durationSeconds: mapped.durationSeconds,
+        billsec: mapped.billsec,
+        recordingUrl: null,
+        callSessionId: sessionKey,
+        aiSummary: mapped.aiSummary,
+        aiRequests: mapped.aiRequests
+      });
+    }
+    return { finalized: true, mapped };
+  }
+
+  /**
    * Check all 'engaged' calls: update call_history live, finalize ended calls, or handle >= 5-min timeouts.
    *
    * @param {number} [timeoutSeconds=300]
@@ -71,9 +139,33 @@ class CronEngagedService {
     for (const item of engagedCalls) {
       const elapsed = Number(item.elapsed_seconds) || 0;
       const sessionKey = item.call_id ? String(item.call_id) : null;
+      const isAiCall = isAiCallMode(item.call_mode);
 
-      // 1. Poll Main Engine call history using that business's dialyra_token
-      if (item.call_id && item.dialyra_token) {
+      // 1A. AI Agent Call: poll dedicated v3 result endpoint
+      if (isAiCall && item.call_id && item.dialyra_token) {
+        try {
+          const aiResult = await cronEngagedRepo.fetchAiCallResult(item.call_id, item.dialyra_token);
+          if (aiResult) {
+            const outcome = await this._handleAiCallPoll(aiResult, item);
+            if (outcome.finalized) {
+              await logService.logSuccess(
+                `[EngagedCron] Reconciled AI Call #${item.call_id} (Order #${item.order_id}): ${outcome.mapped.customerResponse}.`,
+                { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, call_mode: 'ai_agent', outcome: outcome.mapped.customerResponse, summary: outcome.mapped.aiSummary } }
+              );
+              summary.reconciled++;
+              continue;
+            }
+          }
+        } catch (lookupErr) {
+          await logService.logCaution(`[EngagedCron] AI result lookup failed for Call #${item.call_id} (Order #${item.order_id}): ${lookupErr.message}.`, {
+            business_id: item.business_id,
+            context: { queue_id: item.queue_id, call_id: item.call_id, call_mode: 'ai_agent' }
+          });
+        }
+      }
+
+      // 1B. Standard Flow Call: poll call history endpoint
+      if (!isAiCall && item.call_id && item.dialyra_token) {
         try {
           const engineRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id, item.dialyra_token);
           if (engineRecord) {
@@ -146,20 +238,30 @@ class CronEngagedService {
         }
       }
 
-      // 4b. Final re-fetch after hangup so we NEVER discard a real confirmation / DTMF sequence
+      // 4b. Final re-fetch after hangup so we NEVER discard a real confirmation / DTMF sequence / AI outcome
       if (item.call_id && item.dialyra_token) {
         try {
-          const finalRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id, item.dialyra_token);
-          if (this._hasRecoverableEvidence(finalRecord)) {
-            await callbackService.handleCallback(this._buildCallbackPayload(finalRecord, item), { forceFinalize: true });
-            // claimTimedOutRow already moved 'engaged' -> 'retry', so callback's wasEngaged was false
-            await cronEngagedRepo.releaseCapacitySlot(item.business_id);
-            await logService.logSuccess(
-              `[EngagedCron] Timeout recovered real outcome for Call #${item.call_id} (Order #${item.order_id}) via final history snapshot.`,
-              { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, elapsed } }
-            );
-            summary.reconciled++;
-            continue;
+          if (isAiCall) {
+            const finalAi = await cronEngagedRepo.fetchAiCallResult(item.call_id, item.dialyra_token);
+            if (finalAi) {
+              await this._handleAiCallPoll(finalAi, item, { forceFinalize: true });
+              await cronEngagedRepo.releaseCapacitySlot(item.business_id);
+              summary.reconciled++;
+              continue;
+            }
+          } else {
+            const finalRecord = await cronEngagedRepo.fetchEngineCallHistory(item.call_id, item.dialyra_token);
+            if (this._hasRecoverableEvidence(finalRecord)) {
+              await callbackService.handleCallback(this._buildCallbackPayload(finalRecord, item), { forceFinalize: true });
+              // claimTimedOutRow already moved 'engaged' -> 'retry', so callback's wasEngaged was false
+              await cronEngagedRepo.releaseCapacitySlot(item.business_id);
+              await logService.logSuccess(
+                `[EngagedCron] Timeout recovered real outcome for Call #${item.call_id} (Order #${item.order_id}) via final history snapshot.`,
+                { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, elapsed } }
+              );
+              summary.reconciled++;
+              continue;
+            }
           }
         } catch (refetchErr) {
           await logService.logCaution(

@@ -40,7 +40,7 @@ class OrderService {
    * @param {number} resolvedFlowId - IVR Flow ID (default or VIP override)
    * @returns {Promise<Object>}
    */
-  async createOrder({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId }) {
+  async createOrder({ business, dto, resolvedItems, normalizedPhone, resolvedFlowId, callMode = null }) {
     const businessId = business.business_id;
     const externalOrderId = String(dto.external_order_id);
 
@@ -145,6 +145,7 @@ class OrderService {
         order_total: dto.order_total || '0.00',
         call_status: callStatus,
         resolved_flow_id: resolvedFlowId,
+        call_mode: callMode === 'ai_agent' ? 'ai_agent' : (business.call_mode === 'ai_agent' ? 'ai_agent' : 'flow'),
         order_data: dto,
         enqueueCall: autoCallOn,
         callDelayMins,
@@ -300,6 +301,13 @@ class OrderService {
         callStatus: order.call_status,
         retryCount: order.retry_count,
         resolvedFlowId: order.resolved_flow_id,
+        callMode: order.call_mode === 'ai_agent' ? 'ai_agent' : 'flow',
+        aiSummary: order.ai_summary || null,
+        aiRequests: (() => {
+          if (!order.ai_requests) return [];
+          if (Array.isArray(order.ai_requests)) return order.ai_requests;
+          try { const p = JSON.parse(order.ai_requests); return Array.isArray(p) ? p : []; } catch { return []; }
+        })(),
         createdAt: order.created_at ? order.created_at.toISOString() : null
       })),
       total: result.total,
@@ -345,17 +353,20 @@ class OrderService {
   /**
    * Change the resolved_flow_id for an order (only before moving to call_queue).
    */
-  async updateOrderFlow(businessId, orderId, flowId) {
-    const parsedFlow = parseInt(flowId, 10);
-    if (isNaN(parsedFlow) || parsedFlow <= 0) {
-      const err = new Error('Valid positive flow_id is required.');
-      err.status = 400;
-      throw err;
-    }
+  async updateOrderFlow(businessId, orderId, flowId, callMode = 'flow') {
+    const mode = String(callMode || '').toLowerCase().trim() === 'ai_agent' ? 'ai_agent' : 'flow';
     const order = await orderRepository.findOrderWithItems(businessId, orderId);
     if (!order) {
       const err = new Error(`Order #${orderId} not found.`);
       err.status = 404;
+      throw err;
+    }
+    const parsedFlow = mode === 'ai_agent'
+      ? (parseInt(flowId, 10) > 0 ? parseInt(flowId, 10) : (Number(order.resolved_flow_id) || 101))
+      : parseInt(flowId, 10);
+    if (mode !== 'ai_agent' && (isNaN(parsedFlow) || parsedFlow <= 0)) {
+      const err = new Error('Valid positive flow_id is required.');
+      err.status = 400;
       throw err;
     }
     if (['queued', 'calling', 'engaged', 'confirmed', 'cancelled', 'transferred'].includes(order.call_status)) {
@@ -369,12 +380,17 @@ class OrderService {
       err.status = 400;
       throw err;
     }
-    await orderRepository.updateOrderFlow(businessId, orderId, parsedFlow);
-    await logService.logSuccess(`Updated flow to #${parsedFlow} for Order #${orderId}.`, {
-      business_id: businessId,
-      context: { order_id: orderId, flow_id: parsedFlow }
-    });
-    return { success: true, order_id: orderId, resolved_flow_id: parsedFlow };
+    await orderRepository.updateOrderFlow(businessId, orderId, parsedFlow, mode);
+    await logService.logSuccess(
+      mode === 'ai_agent'
+        ? `Updated call mode to AI Agent Call for Order #${orderId}.`
+        : `Updated flow to #${parsedFlow} for Order #${orderId}.`,
+      {
+        business_id: businessId,
+        context: { order_id: orderId, flow_id: parsedFlow, call_mode: mode }
+      }
+    );
+    return { success: true, order_id: orderId, resolved_flow_id: parsedFlow, call_mode: mode };
   }
 
   /**
@@ -785,7 +801,9 @@ class OrderService {
     durationSeconds = 0,
     billsec = 0,
     recordingUrl = null,
-    callSessionId
+    callSessionId,
+    aiSummary = null,
+    aiRequests = null
   }) {
     // 1. Calculate Retry Policy (computed in MySQL clock to prevent UTC/local skew)
     let shouldRetry = false;
@@ -823,7 +841,9 @@ class OrderService {
       attemptCount: attemptNumber,
       shouldRetry,
       delayMins,
-      externalOrderStatus: syncedExternalStatus
+      externalOrderStatus: syncedExternalStatus,
+      aiSummary,
+      aiRequests
     });
 
     // 3. Log Order Transition
@@ -853,9 +873,20 @@ class OrderService {
         failed: 'dialyra.call_failed'
       };
       const eventName = outcomeEventMap[orderCallStatus] || 'dialyra.call_completed';
-      const noteMsg = orderCallStatus === 'retry_scheduled'
+      let noteMsg = orderCallStatus === 'retry_scheduled'
         ? `Call attempt #${attemptNumber} ended (${customerResponse}). Retry scheduled in ${delayMins}m.`
         : `Call attempt #${attemptNumber} finished: ${orderCallStatus} (response: ${customerResponse}${dtmfKey ? `, DTMF: ${dtmfKey}` : ''}, duration: ${durationSeconds}s).`;
+
+      const safeAiRequests = Array.isArray(aiRequests) ? aiRequests : [];
+      if (aiSummary) {
+        noteMsg += `\nAI Summary: ${aiSummary}`;
+      }
+      if (safeAiRequests.length > 0) {
+        const formattedReqs = safeAiRequests
+          .map((r) => `- ${String(r?.type || 'other').replace(/_/g, ' ')}: ${r?.detail ?? ''}`)
+          .join('\n');
+        noteMsg += `\nAI call change requests:\n${formattedReqs}`;
+      }
 
       storeCallback.dispatch(settings, {
         event: eventName,
@@ -872,6 +903,8 @@ class OrderService {
         duration_seconds: durationSeconds,
         billsec,
         recording_url: recordingUrl,
+        ...(aiSummary ? { ai_summary: aiSummary } : {}),
+        ...(safeAiRequests.length > 0 ? { ai_requests: safeAiRequests } : {}),
         message: noteMsg
       }, order.id).catch(() => {});
     }

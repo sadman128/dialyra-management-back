@@ -23,16 +23,23 @@ class CronQueuedRepository {
         cq.order_id,
         cq.customer_phone,
         cq.flow_id,
+        COALESCE(cq.call_mode, o.call_mode, 'flow') AS call_mode,
         cq.attempt_count,
         cq.next_attempt_at,
         o.external_order_id,
+        o.external_order_status,
         o.resolved_flow_id,
         o.customer_name,
         o.delivery_address,
         o.order_total,
+        o.order_data,
+        bs.domain,
         bs.concurrent_calls,
         bs.default_flow_id,
         bs.dialyra_token,
+        bs.ai_call_instruction,
+        bs.ai_call_voice,
+        bs.ai_call_max_duration_sec,
         cc.active_calls AS concurrency_active_calls,
         cc.max_concurrent_calls AS concurrency_max_calls
       FROM \`call_queue\` cq
@@ -177,11 +184,23 @@ class CronQueuedRepository {
     }
   }
 
+  async getOrderItems(orderId) {
+    const [rows] = await db.query(
+      'SELECT product_name, quantity, unit_price, subtotal FROM `order_items` WHERE `order_id` = ?',
+      [orderId]
+    );
+    return rows || [];
+  }
+
   /**
    * Send origination request to Main Engine.
    */
   async originateCall(payload, timeoutMs = 60000, accessToken = null) {
     return engineClient.originateCall(payload, timeoutMs, accessToken);
+  }
+
+  async originateAiCall(payload, timeoutMs = 60000, accessToken = null) {
+    return engineClient.originateAiCall(payload, timeoutMs, accessToken);
   }
 }
 
