@@ -6,7 +6,7 @@
  */
 
 const {
-  composeAiCallInstruction,
+  buildLiveSystemPrompt,
   normalizeAiVoice,
   normalizeAiMaxDuration
 } = require('../config/aiCalls');
@@ -58,7 +58,7 @@ function buildAiCallPayload(item = {}, orderItems = []) {
 
   return {
     phone: item.customer_phone,
-    instruction: composeAiCallInstruction(item.ai_call_instruction),
+    instruction: buildLiveSystemPrompt(item.ai_call_instruction, context),
     voice: normalizeAiVoice(item.ai_call_voice),
     maxDurationSec: normalizeAiMaxDuration(item.ai_call_max_duration_sec),
     context

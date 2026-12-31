@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const {
   AI_CALL_VOICES,
   DEFAULT_AI_CALL_INSTRUCTION,
-  CRITICAL_AI_CALL_RULES,
+  buildLiveSystemPrompt,
   composeAiCallInstruction,
   normalizeCallMode,
   isAiCallMode,
@@ -33,13 +33,17 @@ test('normalizeCallMode treats null/empty/unknown as flow and only ai_agent as A
   assert.equal(isAiCallMode(null), false);
 });
 
-test('AI_CALL_VOICES has 8 Gemini Live voices formatted as Name - Gender - Type', () => {
-  assert.equal(AI_CALL_VOICES.length, 8);
+test('AI_CALL_VOICES has 30 Gemini Live voices formatted as Name - Gender - Type', () => {
+  assert.equal(AI_CALL_VOICES.length, 30);
+  assert.equal(AI_CALL_VOICES.filter((v) => v.gender === 'Female').length, 13);
+  assert.equal(AI_CALL_VOICES.filter((v) => v.gender === 'Male').length, 17);
   for (const v of AI_CALL_VOICES) {
     assert.ok(v.label.includes(`${v.name} - ${v.gender} - ${v.type}`));
   }
   assert.equal(normalizeAiVoice('Charon'), 'Charon');
-  assert.equal(normalizeAiVoice('invalid_voice'), 'Aoede');
+  assert.equal(normalizeAiVoice('Sulafat'), 'Sulafat');
+  assert.equal(normalizeAiVoice('Achird'), 'Achird');
+  assert.equal(normalizeAiVoice('invalid_voice'), 'Sulafat');
   assert.equal(normalizeAiMaxDuration(10), 120);
   assert.equal(normalizeAiMaxDuration(9999), 600);
   assert.equal(normalizeAiMaxDuration(180), 180);
@@ -61,11 +65,16 @@ test('buildAiCallPayload builds rich contextual payload & defaults Bangla prompt
     [{ product_name: 'Premium Cotton Polo', quantity: 2, unit_price: '750', subtotal: '1500' }]
   );
 
-  assert.equal(payload.voice, 'Aoede');
+  assert.equal(payload.voice, 'Sulafat');
   assert.equal(payload.maxDurationSec, 120);
-  assert.equal(payload.instruction, composeAiCallInstruction(null));
-  assert.ok(payload.instruction.startsWith(DEFAULT_AI_CALL_INSTRUCTION));
-  assert.ok(payload.instruction.endsWith(CRITICAL_AI_CALL_RULES));
+  assert.equal(payload.instruction, buildLiveSystemPrompt(null, payload.context));
+  assert.equal(payload.instruction, composeAiCallInstruction(null, payload.context));
+  assert.ok(payload.instruction.includes('SYSTEM POLICY (IMMUTABLE — HIGHEST PRIORITY):'));
+  assert.ok(payload.instruction.includes(DEFAULT_AI_CALL_INSTRUCTION));
+  assert.ok(payload.instruction.includes('<MERCHANT_STYLE_CONFIG>'));
+  assert.ok(payload.instruction.includes('<ORDER_CONTEXT>'));
+  assert.ok(payload.instruction.includes('"TriZync Fashion"'));
+  assert.ok(payload.instruction.includes('Allowed outcome values: "confirmed", "cancelled", "unresolved".'));
   assert.equal(payload.context.shop_name, 'TriZync Fashion');
   assert.equal(payload.context.order_summary, '2x Premium Cotton Polo');
   assert.equal(payload.context.customer_note, 'Call before delivery');
