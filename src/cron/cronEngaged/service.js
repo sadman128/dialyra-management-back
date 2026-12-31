@@ -149,8 +149,8 @@ class CronEngagedService {
             const outcome = await this._handleAiCallPoll(aiResult, item);
             if (outcome.finalized) {
               await logService.logSuccess(
-                `[EngagedCron] Reconciled AI Call #${item.call_id} (Order #${item.order_id}): ${outcome.mapped.customerResponse}.`,
-                { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, call_mode: 'ai_agent', outcome: outcome.mapped.customerResponse, summary: outcome.mapped.aiSummary } }
+                `[EngagedCron] Reconciled AI Call #${item.call_id} (Order #${item.order_id}): ${outcome.mapped.customerResponse} (status:${aiResult.status || 'unknown'}, outcome:${aiResult.outcome || 'none'}).`,
+                { business_id: item.business_id, context: { queue_id: item.queue_id, order_id: item.order_id, call_id: item.call_id, call_mode: 'ai_agent', engine_status: aiResult.status || null, engine_outcome: aiResult.outcome || null, outcome: outcome.mapped.customerResponse, summary: outcome.mapped.aiSummary } }
               );
               summary.reconciled++;
               continue;

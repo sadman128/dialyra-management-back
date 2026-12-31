@@ -65,6 +65,17 @@ function buildAiCallPayload(item = {}, orderItems = []) {
   };
 }
 
+const TERMINAL_AI_STATUSES = new Set([
+  'completed',
+  'ended',
+  'finished',
+  'failed',
+  'busy',
+  'no_answer',
+  'canceled',
+  'cancelled'
+]);
+
 /**
  * Map a Main Engine v3 AI call result (`/api/v3/runtime/ai/calls/:id/result`)
  * into normalized Dialyra callback fields.
@@ -72,8 +83,10 @@ function buildAiCallPayload(item = {}, orderItems = []) {
 function mapAiResultToOutcome(aiResult = {}) {
   const rawStatus = String(aiResult.status || '').toLowerCase().trim();
   const rawOutcome = String(aiResult.outcome || '').toLowerCase().trim();
-  const isActive = ['pending', 'initiated', 'ringing', 'queued', 'answered', 'in_progress'].includes(rawStatus);
-  const finalized = !isActive && Boolean(rawStatus);
+  const finalized = TERMINAL_AI_STATUSES.has(rawStatus)
+    || rawOutcome === 'confirmed'
+    || rawOutcome === 'cancelled'
+    || rawOutcome === 'canceled';
 
   let customerResponse = 'no_answer';
   let orderCallStatus = 'retry_scheduled';

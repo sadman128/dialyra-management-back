@@ -156,6 +156,13 @@ test('mapAiResultToOutcome handles pending, confirmed, cancelled, and retryable 
     assert.equal(r.isTerminal, false);
     assert.equal(r.durationSeconds, 0);
   }
+
+  for (const activeStatus of ['originating', 'dialing', 'connecting', 'starting', 'active', 'created', '']) {
+    const r = mapAiResultToOutcome({ status: activeStatus, outcome: 'pending' });
+    assert.equal(r.finalized, false);
+    assert.equal(r.customerResponse, 'in_progress');
+    assert.equal(r.isTerminal, false);
+  }
 });
 
 test('cronEngagedService._handleAiCallPoll updates live while pending and finalizes on confirmed', async () => {
