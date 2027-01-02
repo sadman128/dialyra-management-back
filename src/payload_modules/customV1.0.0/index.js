@@ -189,21 +189,45 @@ class CustomV1_0_0_Module {
           ? String(item.subtotal).trim()
           : String(safeUnit * qty);
 
-        normalizedItems.push({
+        const itemOut = {
           external_product_id: extProdId,
           product_id: extProdId,
           product_name: String(item.product_name || item.name || item.title || `Item #${extProdId}`).trim(),
           quantity: qty,
           unit_price: unitPrice,
           subtotal: subtotal
-        });
+        };
+        if (item.size !== undefined && item.size !== null && String(item.size).trim()) {
+          itemOut.size = String(item.size).trim();
+        }
+        if (item.color !== undefined && item.color !== null && String(item.color).trim()) {
+          itemOut.color = String(item.color).trim();
+        }
+        if (Array.isArray(item.meta_data)) {
+          itemOut.meta_data = item.meta_data;
+        }
+        normalizedItems.push(itemOut);
       }
     }
 
-    // 7. Order Total
+    // 7. Order Financial Totals & AI Call Context Fields (default to "0" when omitted)
+    const asAmountString = (...candidates) => {
+      for (const val of candidates) {
+        if (val === undefined || val === null || val === '') continue;
+        const n = Number(val);
+        if (Number.isFinite(n) && n >= 0) return n.toFixed(2).replace(/\.00$/, '');
+      }
+      return '0';
+    };
+
     const rawTotal = payload.order_total !== undefined ? payload.order_total
       : (payload.total !== undefined ? payload.total : payload.amount);
     const orderTotal = asStringField(rawTotal, 'order_total');
+    const shippingAmount = asAmountString(payload.delivery_charge, payload.shipping_amount, payload.shipping_total);
+    const discountAmount = asAmountString(payload.discount, payload.discount_amount, payload.discount_total);
+    const subtotalAmount = asAmountString(payload.subtotal, payload.subtotal_amount);
+    const advancePaid = asAmountString(payload.advance_paid);
+    const expectedDelivery = asStringField(payload.expected_delivery, 'expected_delivery');
 
     // 8. Assemble Canonical Order DTO
     const canonicalDTO = {
@@ -214,6 +238,8 @@ class CustomV1_0_0_Module {
       currency: payload.currency ? String(payload.currency).toUpperCase() : 'BDT',
       payment_method: payload.payment_method ? String(payload.payment_method).toLowerCase() : 'cod',
       delivery_address: deliveryAddress,
+      advance_paid: advancePaid,
+      expected_delivery: expectedDelivery,
       items: normalizedItems,
 
       order: {
@@ -222,6 +248,10 @@ class CustomV1_0_0_Module {
         status: payload.status ? String(payload.status) : 'processing',
         currency: payload.currency ? String(payload.currency).toUpperCase() : 'BDT',
         total_amount: orderTotal,
+        subtotal_amount: subtotalAmount,
+        shipping_amount: shippingAmount,
+        discount_amount: discountAmount,
+        advance_paid: advancePaid,
         payment_method: payload.payment_method ? String(payload.payment_method) : 'cod',
         customer_note: payload.customer_note ? String(payload.customer_note).trim() : null,
         created_at: payload.created_at || new Date().toISOString()
