@@ -18,8 +18,56 @@ function buildOrderSummary(items = [], fallback = '') {
     .join(', ');
 }
 
+const NAME_PREFIX_RE = /^(md\.?|mohammad|mohammed|muhammad|mst\.?|mrs\.?|mr\.?|ms\.?|dr\.?|sk\.?|sheikh|haji)\s+/i;
+
+function extractShortName(fullName = '') {
+  let clean = String(fullName || '').trim().replace(/\s+/g, ' ');
+  while (NAME_PREFIX_RE.test(clean)) {
+    clean = clean.replace(NAME_PREFIX_RE, '').trim();
+  }
+  if (!clean) return 'Customer';
+  return clean.split(' ')[0];
+}
+
+function parsePositiveAmount(val) {
+  if (val === undefined || val === null || val === '') return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return n.toFixed(2).replace(/\.00$/, '');
+}
+
+function formatRelativeOrderDate(rawDate, now = new Date()) {
+  if (!rawDate) return null;
+  const d = new Date(rawDate);
+  if (Number.isNaN(d.getTime())) return null;
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  });
+  const orderDay = fmt.format(d);
+  const today = fmt.format(now);
+  if (orderDay === today) return 'Today';
+  const yesterday = fmt.format(new Date(now.getTime() - 86400000));
+  if (orderDay === yesterday) return 'Yesterday';
+  return orderDay;
+}
+
+function extractItemAttr(metaData, pattern) {
+  if (!Array.isArray(metaData)) return null;
+  for (const m of metaData) {
+    if (!m || typeof m !== 'object') continue;
+    const key = String(m.display_key || m.key || '').trim();
+    if (!pattern.test(key)) continue;
+    const val = String(m.display_value ?? m.value ?? '').trim();
+    if (val) return val;
+  }
+  return null;
+}
+
 function buildAiCallPayload(item = {}, orderItems = []) {
-  const extOrderId = String(item.external_order_id || item.order_id);
+  const extOrderId = String(item.external_order_id || item.order_id || '').trim();
   let parsedOrderData = null;
   if (item.order_data) {
     try {
@@ -29,36 +77,90 @@ function buildAiCallPayload(item = {}, orderItems = []) {
     }
   }
 
-  const normalizedItems = Array.isArray(orderItems)
-    ? orderItems.map((it) => ({
-        name: String(it.product_name || it.name || 'Item').trim(),
-        quantity: Number(it.quantity) || 1,
-        unit_price: String(it.unit_price ?? '0'),
-        subtotal: String(it.subtotal ?? '0')
-      }))
-    : [];
+  const dtoItems = Array.isArray(parsedOrderData?.items) ? parsedOrderData.items : [];
+  const sourceItems = Array.isArray(orderItems) && orderItems.length > 0 ? orderItems : dtoItems;
 
+  const normalizedItems = sourceItems.map((it, idx) => {
+    const qty = Number(it.quantity ?? it.qty) || 1;
+    const priceRaw = it.unit_price ?? it.price ?? it.subtotal ?? '0';
+    const priceNum = Number(priceRaw);
+    const price = Number.isFinite(priceNum) ? priceNum.toFixed(2).replace(/\.00$/, '') : '0';
+    const meta = Array.isArray(it.meta_data)
+      ? it.meta_data
+      : (Array.isArray(dtoItems[idx]?.meta_data) ? dtoItems[idx].meta_data : []);
+
+    const out = {
+      name: String(it.product_name || it.name || 'Item').trim(),
+      qty,
+      price
+    };
+    const size = it.size ? String(it.size).trim() : extractItemAttr(meta, /size/i);
+    const color = it.color ? String(it.color).trim() : extractItemAttr(meta, /colou?r/i);
+    if (size) out.size = size;
+    if (color) out.color = color;
+    return out;
+  });
+
+  const customerName = String(item.customer_name || 'Customer').trim();
   const context = {
     shop_name: String(item.domain || item.business_domain || 'our shop').trim(),
-    order_id: extOrderId,
-    internal_order_id: String(item.order_id),
-    customer_name: String(item.customer_name || 'Customer').trim(),
-    customer_phone: String(item.customer_phone || '').trim(),
-    order_total: String(item.order_total || '0'),
-    currency: String(parsedOrderData?.currency || 'BDT').toUpperCase(),
-    payment_method: String(parsedOrderData?.payment_method || 'COD').toUpperCase(),
-    order_summary: buildOrderSummary(normalizedItems, parsedOrderData?.order_summary || '')
+    customer_name: customerName,
+    customer_phone: String(item.customer_phone || '').trim()
   };
 
-  if (item.delivery_address) context.delivery_address = String(item.delivery_address).trim();
-  if (item.external_order_status) context.order_status = String(item.external_order_status).trim();
+  if (item.delivery_address && String(item.delivery_address).trim()) {
+    context.delivery_address = String(item.delivery_address).trim();
+  }
+  if (normalizedItems.length > 0) {
+    context.items = normalizedItems;
+  }
+
+  const totalNum = Number(item.order_total ?? 0);
+  context.order_total = Number.isFinite(totalNum) ? totalNum.toFixed(2).replace(/\.00$/, '') : '0';
+  context.currency = String(parsedOrderData?.currency || 'BDT').toUpperCase();
+  context.payment_method = String(parsedOrderData?.payment_method || 'COD').toUpperCase();
+
+  const orderNumber = String(parsedOrderData?.order?.order_number || extOrderId || '').trim();
+  if (orderNumber) {
+    context.order_number = orderNumber.startsWith('#') ? orderNumber : `#${orderNumber}`;
+  }
+
+  const deliveryCharge = parsePositiveAmount(parsedOrderData?.order?.shipping_amount);
+  const discount = parsePositiveAmount(parsedOrderData?.order?.discount_amount);
+  if (deliveryCharge) context.delivery_charge = deliveryCharge;
+  if (discount) context.discount = discount;
+
+  if (deliveryCharge || discount) {
+    let subtotal = parsePositiveAmount(parsedOrderData?.order?.subtotal_amount);
+    if (!subtotal && normalizedItems.length > 0) {
+      const sum = normalizedItems.reduce((acc, it) => acc + (Number(it.qty) || 1) * (Number(it.price) || 0), 0);
+      subtotal = parsePositiveAmount(sum);
+    }
+    if (subtotal) context.subtotal = subtotal;
+  }
+
+  const advancePaid = parsePositiveAmount(parsedOrderData?.advance_paid ?? parsedOrderData?.order?.advance_paid);
+  if (advancePaid) context.advance_paid = advancePaid;
+
   const note = parsedOrderData?.order?.customer_note || parsedOrderData?.customer_note || null;
-  if (note) context.customer_note = String(note).trim();
-  if (normalizedItems.length > 0) context.items = normalizedItems;
+  if (note && String(note).trim()) context.customer_note = String(note).trim();
+
+  const expectedDelivery = item.expected_delivery || parsedOrderData?.expected_delivery || null;
+  if (expectedDelivery && String(expectedDelivery).trim()) {
+    context.expected_delivery = String(expectedDelivery).trim();
+  }
+
+  const orderDate = formatRelativeOrderDate(parsedOrderData?.order?.created_at || item.created_at);
+  if (orderDate) context.order_date = orderDate;
+
+  const promptContext = {
+    ...context,
+    customer_short_name: extractShortName(customerName)
+  };
 
   return {
     phone: item.customer_phone,
-    instruction: buildLiveSystemPrompt(item.ai_call_instruction, context),
+    instruction: buildLiveSystemPrompt(item.ai_call_instruction, promptContext),
     voice: normalizeAiVoice(item.ai_call_voice),
     maxDurationSec: normalizeAiMaxDuration(item.ai_call_max_duration_sec),
     context
@@ -133,6 +235,8 @@ function mapAiResultToOutcome(aiResult = {}) {
 
 module.exports = {
   buildOrderSummary,
+  extractShortName,
+  formatRelativeOrderDate,
   buildAiCallPayload,
   mapAiResultToOutcome
 };

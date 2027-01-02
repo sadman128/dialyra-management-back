@@ -44,43 +44,66 @@ test('AI_CALL_VOICES has 30 Gemini Live voices formatted as Name - Gender - Type
   assert.equal(normalizeAiVoice('Sulafat'), 'Sulafat');
   assert.equal(normalizeAiVoice('Achird'), 'Achird');
   assert.equal(normalizeAiVoice('invalid_voice'), 'Sulafat');
-  assert.equal(normalizeAiMaxDuration(10), 120);
+  assert.equal(normalizeAiMaxDuration(10), 300);
   assert.equal(normalizeAiMaxDuration(9999), 600);
   assert.equal(normalizeAiMaxDuration(180), 180);
 });
 
-test('buildAiCallPayload builds rich contextual payload & defaults Bangla prompt', () => {
+test('buildAiCallPayload builds clean flat context matching Main Engine checklist', () => {
   const payload = buildAiCallPayload(
     {
       order_id: 42,
       external_order_id: '2139',
       domain: 'TriZync Fashion',
-      customer_name: 'Sadman Hossain',
+      customer_name: 'Md. Sadman Hossain',
       customer_phone: '+8801700000000',
       delivery_address: '24/6 Mirpur, Kazipara',
       order_total: '1500.00',
       external_order_status: 'processing',
-      order_data: JSON.stringify({ payment_method: 'cod', currency: 'bdt', customer_note: 'Call before delivery' })
+      order_data: JSON.stringify({
+        payment_method: 'cod',
+        currency: 'bdt',
+        order: {
+          order_number: '2139',
+          shipping_amount: '100.00',
+          discount_amount: '0.00',
+          customer_note: 'Call before delivery',
+          created_at: new Date().toISOString()
+        },
+        advance_paid: '100.00',
+        items: [{ meta_data: [{ key: 'Size', value: 'XL' }, { key: 'Color', value: 'Black' }] }]
+      })
     },
-    [{ product_name: 'Premium Cotton Polo', quantity: 2, unit_price: '750', subtotal: '1500' }]
+    [{ product_name: 'Premium Cotton Polo', quantity: 2, unit_price: '700.00', subtotal: '1400.00' }]
   );
 
   assert.equal(payload.voice, 'Sulafat');
-  assert.equal(payload.maxDurationSec, 120);
-  assert.equal(payload.instruction, buildLiveSystemPrompt(null, payload.context));
-  assert.equal(payload.instruction, composeAiCallInstruction(null, payload.context));
+  assert.equal(payload.maxDurationSec, 300);
   assert.ok(payload.instruction.includes('SYSTEM POLICY (IMMUTABLE — HIGHEST PRIORITY):'));
   assert.ok(payload.instruction.includes(DEFAULT_AI_CALL_INSTRUCTION));
   assert.ok(payload.instruction.includes('<MERCHANT_STYLE_CONFIG>'));
   assert.ok(payload.instruction.includes('<ORDER_CONTEXT>'));
+  assert.ok(payload.instruction.includes('"customer_short_name": "Sadman"'));
   assert.ok(payload.instruction.includes('"TriZync Fashion"'));
-  assert.ok(payload.instruction.includes('Allowed outcome values: "confirmed", "cancelled", "unresolved".'));
+  assert.ok(payload.instruction.includes('Allowed outcome values: "confirmed", "cancelled", "callback_needed", "unresolved".'));
+
   assert.equal(payload.context.shop_name, 'TriZync Fashion');
-  assert.equal(payload.context.order_summary, '2x Premium Cotton Polo');
+  assert.equal(payload.context.order_number, '#2139');
+  assert.equal(payload.context.order_total, '1500');
+  assert.equal(payload.context.delivery_charge, '100');
+  assert.equal(payload.context.subtotal, '1400');
+  assert.equal(payload.context.discount, undefined); // 0.00 omitted
+  assert.equal(payload.context.advance_paid, '100');
+  assert.equal(payload.context.order_date, 'Today');
   assert.equal(payload.context.customer_note, 'Call before delivery');
   assert.equal(payload.context.payment_method, 'COD');
   assert.equal(payload.context.currency, 'BDT');
-  assert.equal(payload.context.items.length, 1);
+  assert.equal(payload.context.internal_order_id, undefined);
+  assert.equal(payload.context.order_status, undefined);
+  assert.equal(payload.context.customer_short_name, undefined); // kept in prompt <ORDER_CONTEXT>, not API context
+  assert.deepEqual(payload.context.items, [
+    { name: 'Premium Cotton Polo', qty: 2, price: '700', size: 'XL', color: 'Black' }
+  ]);
 });
 
 test('originateAiCall sends JSON for short prompts and multipart .txt file for long prompts', async () => {
